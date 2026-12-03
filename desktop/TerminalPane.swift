@@ -40,7 +40,7 @@ struct TerminalPane: View {
         VStack(spacing: 0) {
             ZStack {
                 EmbeddedTerminal(host: host, verify: verifyNext ?? verify, chineseQueries: queryRequested,
-                                 isActive: isActive && hasTerminal && ended == nil, inputTarget: inputTarget,
+                                 isActive: isActive && ended == nil, ready: hasTerminal, inputTarget: inputTarget,
                                  progress: progress, onQuestion: openQuestion) { code, message in
                     inputTarget.terminal?.conversation?.cancel("SSH 会话已结束。")
                     let reason = progress.failure ?? message ?? (code == 0 ? "SSH 会话已结束" : "SSH 连接已断开")
@@ -96,11 +96,16 @@ struct TerminalPane: View {
                     .accessibilityLabel(ended ?? "已连接 " + endpoint)
             }
             Spacer(minLength: 10)
+            if ended == nil, let state = inputTarget.questionState {
+                Text(state.hint)
+            } else if ended == nil && (inputTarget.plain || !queryRequested) {
+                Text("普通 SSH · ⌘I 提问")
+            }
             if ended != nil {
                 Button("重新连接") { reconnect(verify: false) }
                     .buttonStyle(.plain)
             } else {
-                Button { inputTarget.terminal?.editQuestion("") } label: {
+                Button { inputTarget.terminal?.openQuestionEditor() } label: {
                     Label("终端提问", systemImage: "sparkles")
                 }
                 .keyboardShortcut("i", modifiers: .command)
@@ -125,7 +130,7 @@ struct TerminalPane: View {
     private var queryHelp: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("在终端里用中文提问").font(.headline)
-            Text("在 Bash 或 zsh 的空白提示符直接输入中文，再按回车生成建议。核对命令后按 Y 执行，按 N 取消。命令输出和中文回答会留在终端记录中。普通终端界面也可按 ⌘I 提问。")
+            Text("在 Bash 或 zsh 的空白提示符输入以中文开头的问题，按回车预览命令。按 Y 执行，按 N 取消。英文开头的问题或普通 SSH 会话可按 ⌘I 提问。等待提示符时，按 ⌥↩ 可将这行文字直接发给前台程序。")
                 .font(.callout)
             Divider()
             if ended != nil {
@@ -161,42 +166,53 @@ struct TerminalPane: View {
         showLogs = false
         progress.reset()
         inputTarget.integrationDetected = false
+        inputTarget.questionState = nil
+        inputTarget.plain = false
         verifyNext = verify
         if let queries { chineseQueries = queries }
         attempt += 1
     }
 }
 
+enum TerminalQuestionState {
+    case editing, waiting, submitted
+
+    var hint: String {
+        switch self {
+        case .editing: "提问中 · ↩ 预览 · Esc 取消"
+        case .waiting: "等待提示符 · ↩ 暂存问题 · ⌥↩ 发送原文"
+        case .submitted: "问题已暂存 · 等待提示符 · Esc 取消"
+        }
+    }
+}
+
 @MainActor
 private final class TerminalInputTarget: ObservableObject {
     @Published var integrationDetected = false
+    @Published var questionState: TerminalQuestionState?
+    @Published var plain = false
     weak var terminal: SessionTerminalView?
 }
 
-final class SessionTerminalView: LocalProcessTerminalView, NSTextFieldDelegate {
+final class SessionTerminalView: LocalProcessTerminalView {
     var isSelected = true
+    var readyForQuestions = true
     let promptToken = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     let connectionToken = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     var onConnectionEvent: ((String) -> Void)?
-    private var awaitingPrompt = true
-    private struct EarlyInput {
-        var text = ""
-        var bytes = [UInt8]()
-        var submitted = false
-    }
-    private var earlyInput: EarlyInput?
-    private var inputTimeout: Task<Void, Never>?
-    private var sentChineseLine = ""
-    private var submittedChineseLine: String?
-    private var recoveredQuestion: String?
-
+    // Keep only the shape of text typed on the remote line, never its contents.
+    // A nil shape means a shell editing key (e.g. history) owns the line.
+    private var shellWhitespace: [Bool]? = []
+    private var editorReady = false
+    private var receivedDirectory = false
+    var plainShell = false
+    var onPlainShell: (() -> Void)?
+    var onQuestionState: ((TerminalQuestionState?) -> Void)?
+    private var waitingKeyMonitor: Any?
     private weak var promptStart: BufferLine?
     private weak var promptLine: BufferLine?
     private var promptColumn = 0
 
-    // ZLE reports line editing independently of the drawn prompt. Themes can
-    // replace PROMPT or move the cursor while the same empty line is active.
-    private var emptyZshEditor = false
     var onIntegrationDetected: (() -> Void)?
     private var detectedIntegration = false
     var onQuestion: ((String, String?) -> Void)?
@@ -269,8 +285,14 @@ final class SessionTerminalView: LocalProcessTerminalView, NSTextFieldDelegate {
             }
             conversation.cancel("SSH 有新的连续输出，已返回终端。")
         }
+        let editing = draft != nil || hasMarkedText()
+        if editing { draftDisplay.erase(in: getTerminal()) }
         super.dataReceived(slice: slice)
         resolvePromptInput()
+        if editing {
+            if getTerminal().isCurrentBufferAlternate { discardQuestion(); unmarkText() }
+            else { redrawDraft() }
+        }
     }
 
     func consumeReviewKey(_ event: NSEvent) -> Bool {
@@ -284,134 +306,212 @@ final class SessionTerminalView: LocalProcessTerminalView, NSTextFieldDelegate {
         return true
     }
 
-    var atPrompt: Bool {
+    private var blankShellLine: Bool {
+        if let shellWhitespace { return shellWhitespace.allSatisfy { $0 } }
+        // History and completion can replace the line. Only treat a Chinese
+        // commit as a command argument when a visible command precedes it.
         let term = getTerminal(), cursor = term.getCursorLocation()
-        return isSelected && window != nil && process.running && !term.isCurrentBufferAlternate &&
-            (emptyZshEditor || (promptLine != nil && promptLine === term.getLine(row: cursor.y) && cursor.x == promptColumn))
+        guard editorReady, let promptLine else { return true }
+        let onPromptRow = promptLine === term.getLine(row: cursor.y)
+        let end = onPromptRow ? max(promptColumn, min(cursor.x, promptLine.count)) : promptLine.count
+        return promptLine.translateToString(trimRight: true, startCol: promptColumn, endCol: end)
+            .trimmingCharacters(in: .whitespaces.union(CharacterSet(charactersIn: "\0"))).isEmpty
+    }
+
+    var atPrompt: Bool {
+        isSelected && readyForQuestions && window != nil && process.running && !getTerminal().isCurrentBufferAlternate &&
+            editorReady && receivedDirectory && blankShellLine
     }
 
     private static func startsChineseQuestion(_ text: String) -> Bool {
-        text.trimmingCharacters(in: .whitespaces).unicodeScalars.first?.properties.isIdeographic == true
+        guard let first = text.unicodeScalars.first(where: {
+            !CharacterSet.whitespacesAndNewlines.contains($0) && !$0.properties.isDefaultIgnorableCodePoint
+        }) else { return false }
+        // An IME may commit the opening quote in a separate event.
+        return first.properties.isIdeographic || "“‘「『【（".unicodeScalars.contains(first)
     }
 
-    private func beginChineseQuestion(_ text: String) -> Bool {
-        guard onQuestion != nil, Self.startsChineseQuestion(text), atPrompt, currentDirectory != nil else { return false }
-        editQuestion(text)
+    func routeChinese(_ text: String, pasted: Bool) -> Bool {
+        guard isSelected, process.running, onQuestion != nil, !text.isEmpty,
+              !plainShell, !getTerminal().isCurrentBufferAlternate,
+              Self.startsChineseQuestion(text) else { return false }
+        scroll(toPosition: 1)
+        guard blankShellLine else { return false }
+        guard text.utf8.count <= Self.maxQuestionBytes else {
+            editQuestion("", waiting: !atPrompt)
+            NSSound.beep()
+            return true
+        }
+        let chunk = pasted ? text.trimmingCharacters(in: .whitespacesAndNewlines) : text
+        editQuestion(chunk, waiting: !atPrompt)
         return true
     }
 
-    // An SSH prompt and its directory arrive asynchronously. Keep type-ahead
-    // local briefly, including Return, until the shell identifies its editor.
-    private func queueChinese(_ text: String, pasted: Bool) -> Bool {
-        guard isSelected, onQuestion != nil, detectedIntegration, awaitingPrompt, earlyInput != nil || !atPrompt || currentDirectory == nil,
-              !getTerminal().isCurrentBufferAlternate, !text.isEmpty,
-              !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-              earlyInput != nil || Self.startsChineseQuestion(text)
-        else { return false }
-        var pending = earlyInput ?? EarlyInput()
-        guard !pending.submitted, pending.text.utf8.count + text.utf8.count <= 8192 else { return false }
-        pending.text += text
-        if pasted && getTerminal().bracketedPasteMode {
-            pending.bytes += EscapeSequences.bracketedPasteStart + Array(text.utf8) + EscapeSequences.bracketedPasteEnd
-        } else { pending.bytes += text.utf8 }
-        if earlyInput == nil {
-            inputTimeout = Task { @MainActor [weak self] in
-                do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
-                guard let self else { return }
-                if self.atPrompt { self.resolvePromptInput(requireDirectory: false) }
-                else { self.flushEarlyInput() }
+    // There is no way to infer whether a foreground process is reading stdin
+    // from elapsed time. Only a new prompt can claim a question automatically.
+    func resolvePromptInput() {
+        guard var line = draft, line.waiting, isSelected, readyForQuestions, process.running, conversation == nil,
+              !getTerminal().isCurrentBufferAlternate, atPrompt || plainShell else { return }
+        line.waiting = false
+        line.directory = currentDirectory
+        draft = line
+        if line.submitted && !hasMarkedText() { submitDraft(line) }
+        else { redrawDraft() }
+    }
+
+    func consumePendingShortcut(_ event: NSEvent) -> Bool {
+        guard let line = draft, line.waiting, isSelected, event.window === window,
+              window?.firstResponder === self, !hasMarkedText() else { return false }
+        let flags = event.modifierFlags.intersection([.control, .option, .command, .shift])
+        guard flags == [.option], event.keyCode == 36 || event.keyCode == 76 else { return false }
+        // Re-check the editor after the key event has reached this session.
+        if editorReady || plainShell { resolvePromptInput(); return true }
+        guard process.running else { return true }
+        discardQuestion()
+        forward(Array((line.before + line.after + "\r").utf8)[...])
+        return true
+    }
+
+    func openQuestionEditor() {
+        guard isSelected, process.running, !getTerminal().isCurrentBufferAlternate else { return }
+        if draft?.waiting == true {
+            draft?.waiting = false
+            draft?.submitted = false
+            redrawDraft()
+        }
+        editQuestion("")
+    }
+
+    private func draftEdited() {
+        if draft?.submitted == true { draft?.submitted = false }
+    }
+
+    private func submitDraft(_ line: QuestionDraft) {
+        let question = (line.before + line.after).trimmingCharacters(in: .whitespacesAndNewlines)
+        discardQuestion()
+        if !question.isEmpty { onQuestion?(question, line.directory) }
+    }
+
+    private struct QuestionDraft {
+        var before: String
+        var after = ""
+        var directory: String?
+        var waiting = false
+        var submitted = false
+
+        var state: TerminalQuestionState { waiting ? (submitted ? .submitted : .waiting) : .editing }
+    }
+    private var draft: QuestionDraft? {
+        didSet {
+            guard oldValue?.state != draft?.state else { return }
+            onQuestionState?(draft?.state)
+            if draft?.waiting == true && waitingKeyMonitor == nil {
+                waitingKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                    self?.consumePendingShortcut(event) == true ? nil : event
+                }
+            } else if draft?.waiting != true, let waitingKeyMonitor {
+                NSEvent.removeMonitor(waitingKeyMonitor)
+                self.waitingKeyMonitor = nil
             }
         }
-        earlyInput = pending
-        return true
     }
+    private let draftDisplay = TerminalDraftDisplay()
 
-    private func takeEarlyInput() -> EarlyInput? {
-        inputTimeout?.cancel()
-        inputTimeout = nil
-        defer { earlyInput = nil }
-        return earlyInput
-    }
-
-    private func flushEarlyInput() {
-        guard let pending = takeEarlyInput(), isSelected, process.running else { return }
-        forward(pending.bytes[...])
-        sentChineseLine = pending.text
-        if pending.submitted { forward([13]) }
-    }
-
-    private func resolvePromptInput(requireDirectory: Bool = true) {
-        guard isSelected, conversation == nil, atPrompt, !requireDirectory || currentDirectory != nil else { return }
-        if let pending = takeEarlyInput() {
-            if pending.submitted { onQuestion?(pending.text, currentDirectory) }
-            else { editQuestion(pending.text) }
-        } else if let text = recoveredQuestion {
-            recoveredQuestion = nil
-            // The fallback reopens the locally typed draft. Only a new local
-            // Return may submit it to the model.
-            editQuestion(text)
-        }
-    }
-
-    func resetInputRouting() {
-        _ = takeEarlyInput()
-        sentChineseLine = ""
-        submittedChineseLine = nil
-        recoveredQuestion = nil
-    }
-
-    private var questionField: NSTextField?
-    private var questionDirectory: String?
-
-    func editQuestion(_ initial: String) {
+    func editQuestion(_ initial: String, waiting: Bool = false) {
         guard isSelected, let window, process.running, conversation == nil else { return }
         guard !getTerminal().isCurrentBufferAlternate else { NSSound.beep(); return }
-        if let questionField { window.makeFirstResponder(questionField); return }
-        let screenRect = firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil)
-        let caret = convert(window.convertFromScreen(screenRect), from: nil)
-        let x = max(0, min(caret.minX, bounds.width - 170))
-        let field = NSTextField(frame: NSRect(x: x, y: max(0, min(caret.minY - 2, bounds.height - 24)),
-                                               width: max(100, bounds.width - x - 16), height: max(24, caret.height + 2)))
-        field.isBezeled = false
-        field.drawsBackground = true
-        field.backgroundColor = terminalBackground
-        field.textColor = .systemMint
-        field.font = font
-        field.focusRingType = .none
-        field.lineBreakMode = .byClipping
-        field.autoresizingMask = [.width, .minYMargin]
-        field.placeholderString = "输入问题，按回车预览命令"
-        field.setAccessibilityLabel("当前 SSH 提示符的问题")
-        field.stringValue = initial
-        field.delegate = self
-        questionField = field
-        questionDirectory = atPrompt ? currentDirectory : nil
-        addSubview(field)
-        window.makeFirstResponder(field)
-        field.currentEditor()?.selectedRange = NSRange(location: (initial as NSString).length, length: 0)
+        if draft == nil {
+            draft = QuestionDraft(before: Self.draftText(initial), directory: atPrompt ? currentDirectory : nil, waiting: waiting)
+            redrawDraft()
+        }
+        if readyForQuestions, window.firstResponder !== self { window.makeFirstResponder(self) }
+    }
+
+    private static let maxQuestionBytes = 8192
+
+    private static func draftText(_ text: String) -> String {
+        RemoteCommandResult.visibleText(text).components(separatedBy: .newlines).joined(separator: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+    }
+
+    private func redrawDraft() {
+        let terminal = getTerminal()
+        draftDisplay.erase(in: terminal)
+        let composingAtShell = hasMarkedText() && isSelected && editorReady && receivedDirectory
+        guard !terminal.isCurrentBufferAlternate, draft?.waiting != true, draft != nil || composingAtShell else {
+            feed(text: "")
+            return
+        }
+        scroll(toPosition: 1)
+        let marked = composition.string as NSString
+        let selectionEnd = min(marked.length, NSMaxRange(compositionSelection))
+        let parts = draftParts(replacing: markedReplacement)
+        draftDisplay.paint(in: terminal, before: parts.before,
+                           markedBefore: Self.draftText(marked.substring(to: selectionEnd)),
+                           markedAfter: Self.draftText(marked.substring(from: selectionEnd)),
+                           after: parts.after)
+        feed(text: "")
     }
 
     func discardQuestion() {
-        questionField?.delegate = nil
-        questionField?.removeFromSuperview()
-        questionField = nil
-        questionDirectory = nil
+        draft = nil
+        if hasMarkedText() {
+            inputContext?.discardMarkedText()
+            unmarkText()
+        }
+        draftDisplay.erase(in: getTerminal())
+        feed(text: "")
     }
 
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        guard let field = questionField, control === field, !textView.hasMarkedText() else { return false }
-        let submit = selector == #selector(NSResponder.insertNewline(_:))
-        guard submit || selector == #selector(NSResponder.cancelOperation(_:)) else { return false }
-        let question = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        let directory = questionDirectory
-        discardQuestion()
-        window?.makeFirstResponder(self)
-        if submit && !question.isEmpty { onQuestion?(question, directory) }
+    private func consumeDraftInput(_ data: ArraySlice<UInt8>) -> Bool {
+        guard var line = draft else { return false }
+        switch Array(data) {
+        case [13], [10]:
+            guard !hasMarkedText() else { return true }
+            if line.waiting {
+                draft?.submitted = true
+                resolvePromptInput()
+            } else { submitDraft(line) }
+            return true
+        case [27], [3]:
+            discardQuestion()
+            return true
+        case [8], [127]:
+            _ = line.before.popLast()
+        case EscapeSequences.cmdDelKey, [4]:
+            if !line.after.isEmpty { line.after.removeFirst() }
+        case EscapeSequences.moveLeftApp, EscapeSequences.moveLeftNormal, [2]:
+            if let char = line.before.popLast() { line.after.insert(char, at: line.after.startIndex) }
+        case EscapeSequences.moveRightApp, EscapeSequences.moveRightNormal, [6]:
+            if !line.after.isEmpty { line.before.append(line.after.removeFirst()) }
+        case EscapeSequences.moveHomeApp, EscapeSequences.moveHomeNormal, [1]:
+            line.after = line.before + line.after
+            line.before = ""
+        case EscapeSequences.moveEndApp, EscapeSequences.moveEndNormal, [5]:
+            line.before += line.after
+            line.after = ""
+        case [21]: line.before = ""
+        case [11]: line.after = ""
+        default:
+            guard let text = String(bytes: data, encoding: .utf8),
+                  !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return true }
+            guard line.before.utf8.count + line.after.utf8.count + data.count <= Self.maxQuestionBytes else {
+                NSSound.beep()
+                return true
+            }
+            line.before += text
+        }
+        line.submitted = false
+        draft = line
+        redrawDraft()
         return true
     }
 
-    func controlTextDidEndEditing(_ notification: Notification) {
-        if let field = notification.object as? NSTextField, field === questionField { discardQuestion() }
+    override func setFrameSize(_ newSize: NSSize) {
+        guard draft != nil || hasMarkedText() else { super.setFrameSize(newSize); return }
+        draftDisplay.erase(in: getTerminal())
+        super.setFrameSize(newSize)
+        redrawDraft()
     }
 
     private func noteIntegration() {
@@ -436,45 +536,42 @@ final class SessionTerminalView: LocalProcessTerminalView, NSTextFieldDelegate {
             self?.onConnectionEvent?(String(payload.dropFirst(connectionPrefix.count)))
         }
         let marker = Array(("ryssh-" + promptToken).utf8)
-        let recoveryPrefix = "ryssh-" + promptToken + ":"
-        getTerminal().registerOscHandler(code: 781) { [weak self] bytes in
-            guard let self, self.isSelected, let local = self.submittedChineseLine, bytes.count <= 12000,
-                  let payload = String(bytes: bytes, encoding: .utf8), payload.hasPrefix(recoveryPrefix),
-                  let data = Data(base64Encoded: String(payload.dropFirst(recoveryPrefix.count))),
-                  data == Data(local.utf8) else { return }
-            self.recoveredQuestion = local
-            self.submittedChineseLine = nil
-        }
         getTerminal().registerOscHandler(code: 780) { [weak self] bytes in
-            guard let self, self.awaitingPrompt, bytes.elementsEqual(marker) else { return }
+            guard let self, bytes.elementsEqual(marker) else { return }
             let term = self.getTerminal()
             self.promptStart = term.getLine(row: term.getCursorLocation().y)
         }
         let pathPrefix = "ryssh-" + promptToken + ":"
         getTerminal().registerOscHandler(code: 778) { [weak self] bytes in
-            guard let self, self.awaitingPrompt, bytes.count <= 8192,
+            guard let self, bytes.count <= 8192,
                   let text = String(bytes: bytes, encoding: .utf8), text.hasPrefix(pathPrefix) else { return }
             self.currentDirectory = Self.decodeDirectory(text.dropFirst(pathPrefix.count))
+            self.receivedDirectory = true
         }
         let editorPrefix = pathPrefix + "edit:"
         getTerminal().registerOscHandler(code: 779) { [weak self] bytes in
             guard let self, bytes.count <= 8192, let text = String(bytes: bytes, encoding: .utf8) else { return }
             if text == pathPrefix + "end" {
-                self.emptyZshEditor = false
-                self.currentDirectory = nil
-            } else if self.awaitingPrompt, text.hasPrefix(editorPrefix) {
-                self.emptyZshEditor = true
+                self.leavePrompt()
+            } else if text == pathPrefix + "plain" {
+                self.leavePrompt()
+                self.plainShell = true
+                self.onPlainShell?()
+            } else if text.hasPrefix(editorPrefix) {
+                self.editorReady = true
+                self.receivedDirectory = true
                 self.currentDirectory = Self.decodeDirectory(text.dropFirst(editorPrefix.count))
                 self.noteIntegration()
             }
         }
         getTerminal().registerOscHandler(code: 777) { [weak self] bytes in
-            guard let self, self.awaitingPrompt, bytes.elementsEqual(marker) else { return }
+            guard let self, bytes.elementsEqual(marker) else { return }
             let terminal = self.getTerminal()
             let cursor = terminal.getCursorLocation()
             // A BufferLine follows the prompt as scrollback advances.
             self.promptLine = terminal.getLine(row: cursor.y)
             self.promptColumn = cursor.x
+            self.editorReady = true
             self.noteIntegration()
         }
     }
@@ -486,34 +583,46 @@ final class SessionTerminalView: LocalProcessTerminalView, NSTextFieldDelegate {
     }
 
     override func send(source: TerminalView, data: ArraySlice<UInt8>) {
-        guard conversation == nil else { return }
-        if earlyInput != nil, data.count == 1, data.first == 13 || data.first == 10 {
-            earlyInput?.submitted = true
-            return
+        guard isSelected, conversation == nil else { return }
+        if data.elementsEqual([13]) || data.elementsEqual([10]) {
+            if hasMarkedText() || (imeReturnEvent != nil && imeReturnEvent === NSApp.currentEvent) { return }
         }
-        flushEarlyInput()
+        if consumeDraftInput(data) { return }
+        if let text = String(bytes: data, encoding: .utf8), routeChinese(text, pasted: false) { return }
         forward(data)
     }
 
-    private func forward(_ data: ArraySlice<UInt8>) {
-        if data.elementsEqual([13]) || data.elementsEqual([10]) {
-            submittedChineseLine = sentChineseLine.isEmpty ? nil : sentChineseLine
-            sentChineseLine = ""
-        } else if !data.elementsEqual(EscapeSequences.bracketedPasteStart) && !data.elementsEqual(EscapeSequences.bracketedPasteEnd) {
-            submittedChineseLine = nil
-            if detectedIntegration, let text = String(bytes: data, encoding: .utf8),
-               !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-               !sentChineseLine.isEmpty || (awaitingPrompt && Self.startsChineseQuestion(text)),
-               sentChineseLine.utf8.count + data.count <= 8192 { sentChineseLine += text }
-            else { sentChineseLine = "" }
-        }
-        // A redraw can print PS1 again while editing. A new empty line can
-        // only be recognized after submitting or interrupting the old one.
-        emptyZshEditor = false
+    private func leavePrompt() {
+        editorReady = false
+        receivedDirectory = false
         promptStart = nil
         promptLine = nil
         currentDirectory = nil
-        awaitingPrompt = data.last == 13 || data.last == 10 || data.last == 3
+    }
+
+    private func forward(_ data: ArraySlice<UInt8>) {
+        if editorReady, promptLine == nil, shellWhitespace?.isEmpty == true {
+            // ZLE announces editor state before its theme finishes drawing.
+            // Record the final prompt cell before sending the first keystroke.
+            let terminal = getTerminal(), cursor = terminal.getCursorLocation()
+            promptLine = terminal.getLine(row: cursor.y)
+            promptColumn = cursor.x
+        }
+        if let last = data.last, [3, 10, 13].contains(last) {
+            leavePrompt()
+            shellWhitespace = []
+        } else if data.count == 1, data.first == 8 || data.first == 127 {
+            _ = shellWhitespace?.popLast()
+        } else if data.elementsEqual([21]) {
+            shellWhitespace = []
+        } else if !data.elementsEqual(EscapeSequences.bracketedPasteStart) &&
+                  !data.elementsEqual(EscapeSequences.bracketedPasteEnd) {
+            if let text = String(bytes: data, encoding: .utf8), let length = shellWhitespace?.count,
+               length + text.utf8.count <= 8192,
+               !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) {
+                shellWhitespace?.append(contentsOf: text.map(\.isWhitespace))
+            } else { shellWhitespace = nil }
+        }
         super.send(source: self, data: data)
     }
 
@@ -526,56 +635,131 @@ final class SessionTerminalView: LocalProcessTerminalView, NSTextFieldDelegate {
         window?.makeFirstResponder(self)
         return true
     }
-    // Only committed input goes to SwiftTerm. AppKit can query its current
-    // composition without echoing it in the terminal or a password prompt.
     private var composition = NSAttributedString(string: "")
     private var compositionSelection = NSRange(location: 0, length: 0)
+    private var markedReplacement: NSRange?
+    private weak var imeReturnEvent: NSEvent?
+
+    // NSTextInputClient ranges use UTF-16 offsets and include the marked text
+    // currently on screen. Map those offsets to the committed draft.
+    private func committedRange(for replacement: NSRange) -> NSRange? {
+        guard let draft else { return nil }
+        let current = markedReplacement ?? NSRange(location: draft.before.utf16.count, length: 0)
+        guard replacement.location != NSNotFound else { return current }
+        let markedEnd = current.location + composition.length
+        let length = draft.before.utf16.count + draft.after.utf16.count - current.length + composition.length
+        guard replacement.location >= 0, replacement.location <= length, replacement.length >= 0,
+              replacement.length <= length - replacement.location else { return current }
+        let end = NSMaxRange(replacement)
+        if replacement.location >= current.location && end <= markedEnd { return current }
+        func offset(_ position: Int, upper: Bool) -> Int {
+            if position <= current.location { return position }
+            if position >= markedEnd { return position - composition.length + current.length }
+            return upper ? NSMaxRange(current) : current.location
+        }
+        let lower = offset(replacement.location, upper: false)
+        return NSRange(location: lower, length: offset(end, upper: true) - lower)
+    }
+
+    private func draftParts(replacing range: NSRange?) -> (before: String, after: String) {
+        guard let draft else { return ("", "") }
+        let line = draft.before + draft.after
+        guard let range, let span = Range(range, in: line) else { return (draft.before, draft.after) }
+        return (String(line[..<span.lowerBound]), String(line[span.upperBound...]))
+    }
 
     override func setMarkedText(_ value: Any, selectedRange: NSRange, replacementRange: NSRange) {
-        composition = (value as? NSAttributedString) ?? NSAttributedString(string: value as? String ?? "")
+        guard isSelected, conversation == nil else { return }
+        let next = (value as? NSAttributedString) ?? NSAttributedString(string: value as? String ?? "")
+        guard next.length > 0 else { unmarkText(); return }
+        let replacement = committedRange(for: replacementRange)
+        let parts = draftParts(replacing: replacement)
+        guard parts.before.utf8.count + parts.after.utf8.count + next.string.utf8.count <= Self.maxQuestionBytes else {
+            NSSound.beep()
+            return
+        }
+        draftEdited()
+        markedReplacement = replacement
+        composition = next
         let start = max(0, min(selectedRange.location, composition.length))
         compositionSelection = NSRange(location: start, length: max(0, min(selectedRange.length, composition.length - start)))
+        redrawDraft()
     }
 
     override func hasMarkedText() -> Bool { composition.length > 0 }
 
     override func markedRange() -> NSRange {
-        NSRange(location: hasMarkedText() ? 0 : NSNotFound, length: composition.length)
+        NSRange(location: hasMarkedText() ? (markedReplacement?.location ?? draft?.before.utf16.count ?? 0) : NSNotFound,
+                length: composition.length)
     }
 
-    override func selectedRange() -> NSRange { hasMarkedText() ? compositionSelection : super.selectedRange() }
+    override func selectedRange() -> NSRange {
+        guard draft != nil || hasMarkedText() else { return super.selectedRange() }
+        return NSRange(location: (markedReplacement?.location ?? draft?.before.utf16.count ?? 0) + compositionSelection.location,
+                       length: compositionSelection.length)
+    }
 
     override func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
-        guard hasMarkedText(), range.location >= 0, range.location < composition.length, range.length >= 0 else { return nil }
-        let part = NSRange(location: range.location, length: min(range.length, composition.length - range.location))
+        guard draft != nil || hasMarkedText() else { return nil }
+        let parts = draftParts(replacing: markedReplacement)
+        let string = NSMutableAttributedString(string: parts.before)
+        string.append(composition)
+        string.append(NSAttributedString(string: parts.after))
+        guard range.location >= 0, range.location < string.length, range.length >= 0 else { return nil }
+        let part = NSRange(location: range.location, length: min(range.length, string.length - range.location))
         actualRange?.pointee = part
-        return composition.attributedSubstring(from: part)
+        return string.attributedSubstring(from: part)
     }
 
     override func unmarkText() {
+        guard hasMarkedText() || markedReplacement != nil else { return }
         composition = NSAttributedString(string: "")
         compositionSelection = NSRange(location: 0, length: 0)
+        markedReplacement = nil
+        redrawDraft()
+    }
+
+    private func insertDraftText(_ text: String, replacing range: NSRange?) {
+        let parts = draftParts(replacing: range)
+        guard parts.before.utf8.count + parts.after.utf8.count + text.utf8.count <= Self.maxQuestionBytes else {
+            NSSound.beep()
+            return
+        }
+        draftEdited()
+        draft?.before = parts.before + Self.draftText(text)
+        draft?.after = parts.after
+        redrawDraft()
     }
 
     override func insertText(_ value: Any, replacementRange: NSRange) {
+        let replacement = committedRange(for: replacementRange)
+        if hasMarkedText(), let event = NSApp.currentEvent, event.type == .keyDown, [36, 76].contains(event.keyCode) {
+            imeReturnEvent = event
+        }
         unmarkText()
-        guard conversation == nil else { return }
-        if let text = (value as? NSAttributedString)?.string ?? (value as? String) {
-            if queueChinese(text, pasted: false) || beginChineseQuestion(text) { return }
+        guard conversation == nil, let text = (value as? NSAttributedString)?.string ?? (value as? String) else { return }
+        if draft != nil {
+            insertDraftText(text, replacing: replacement)
+        } else if !routeChinese(text, pasted: false) {
             super.insertText(text, replacementRange: replacementRange)
         }
     }
 
     override func paste(_ sender: Any) {
-        guard conversation == nil else { return }
-        if let text = NSPasteboard.general.string(forType: .string), queueChinese(text, pasted: true) || beginChineseQuestion(text) { return }
-        super.paste(sender)
+        guard conversation == nil, let text = NSPasteboard.general.string(forType: .string) else { return }
+        if draft != nil {
+            let replacement = committedRange(for: NSRange(location: NSNotFound, length: 0))
+            unmarkText()
+            insertDraftText(text, replacing: replacement)
+        } else if !routeChinese(text, pasted: true) {
+            super.paste(sender)
+        }
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil { resetInputRouting(); discardQuestion(); unmarkText() }
-        if isSelected { window?.makeFirstResponder(self) }
+        if window == nil { discardQuestion(); unmarkText() }
+        if isSelected && readyForQuestions { window?.makeFirstResponder(self) }
     }
 }
 
@@ -584,6 +768,7 @@ private struct EmbeddedTerminal: NSViewRepresentable {
     let verify: Bool
     let chineseQueries: Bool
     let isActive: Bool
+    let ready: Bool
     let inputTarget: TerminalInputTarget
     let progress: SSHConnectionProgress
     let onQuestion: (String, String?) -> Void
@@ -594,7 +779,9 @@ private struct EmbeddedTerminal: NSViewRepresentable {
     func makeNSView(context: Context) -> SessionTerminalView {
         let terminal = SessionTerminalView(frame: NSRect(x: 0, y: 0, width: 720, height: 420))
         terminal.isSelected = isActive
+        terminal.readyForQuestions = ready
         terminal.onQuestion = onQuestion
+        terminal.plainShell = !chineseQueries
         terminal.appearance = NSAppearance(named: .darkAqua)
         terminal.caretColor = .systemMint
         terminal.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
@@ -610,6 +797,14 @@ private struct EmbeddedTerminal: NSViewRepresentable {
         terminal.nativeForegroundColor = NSColor(srgbRed: 0.91, green: 0.92, blue: 0.95, alpha: 1)
         terminal.setAccessibilityLabel("SSH 终端，\(host.name)")
         inputTarget.terminal = terminal
+        terminal.onQuestionState = { [weak inputTarget, weak terminal] state in
+            guard inputTarget?.terminal === terminal else { return }
+            inputTarget?.questionState = state
+        }
+        terminal.onPlainShell = { [weak inputTarget, weak terminal] in
+            guard inputTarget?.terminal === terminal else { return }
+            inputTarget?.plain = true
+        }
         terminal.onConnectionEvent = { [weak progress] event in progress?.receive(event) }
         terminal.onIntegrationDetected = { [weak inputTarget, weak progress] in
             inputTarget?.integrationDetected = true
@@ -623,15 +818,16 @@ private struct EmbeddedTerminal: NSViewRepresentable {
     func updateNSView(_ terminal: SessionTerminalView, context: Context) {
         terminal.onQuestion = onQuestion
         context.coordinator.onExit = onExit
-        if terminal.isSelected != isActive {
-            terminal.isSelected = isActive
-            if isActive {
-                terminal.window?.makeFirstResponder(terminal)
-            } else {
-                terminal.conversation?.cancel("已切换会话，本次提问已结束。")
-                terminal.resetInputRouting()
-                terminal.discardQuestion()
-                guard terminal.hasMarkedText() else { return }
+        let wasInteractive = terminal.isSelected && terminal.readyForQuestions
+        terminal.isSelected = isActive
+        terminal.readyForQuestions = ready
+        if isActive && ready && !wasInteractive {
+            terminal.window?.makeFirstResponder(terminal)
+            Task { @MainActor [weak terminal] in terminal?.resolvePromptInput() }
+        } else if !isActive && wasInteractive {
+            terminal.conversation?.cancel("已切换会话，本次提问已结束。")
+            terminal.discardQuestion()
+            if terminal.hasMarkedText() {
                 terminal.inputContext?.discardMarkedText()
                 terminal.unmarkText()
             }
@@ -639,7 +835,7 @@ private struct EmbeddedTerminal: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ terminal: SessionTerminalView, coordinator: Coordinator) {
-        terminal.resetInputRouting()
+        terminal.discardQuestion()
         terminal.conversation?.cancel("会话已关闭。")
         coordinator.close()
     }

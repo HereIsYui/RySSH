@@ -17,16 +17,20 @@ export function supportsQuerySession(config) {
     entries.get('stdinnull') !== 'yes' && entries.get('forkafterauthentication') !== 'yes';
 }
 
+export function plainShellEvent(token) {
+  return `779;ryssh-${token}:plain`;
+}
+
 // zsh needs a startup file to install a hook after themes configure PROMPT.
 // Forward login files to the original ZDOTDIR and remove the bootstrap files
 // before showing the first prompt. No user startup file is modified.
-function zshLauncher(token) {
+function zshLauncher(token, fallback) {
   const restore = 'if [[ $_ryssh_set == 1 ]]; then export ZDOTDIR=$_ryssh_dir; else unset ZDOTDIR; fi';
   const load = name => restore + '\n[[ ! -r ${ZDOTDIR:-$HOME}/.' + name + ' ]] || source "${ZDOTDIR:-$HOME}/.' + name + '"\n';
   const resume = '_ryssh_set=${+ZDOTDIR}; _ryssh_dir=${ZDOTDIR:-$HOME}; export ZDOTDIR=$_ryssh_tmp';
   const setup = [
     'umask_saved=$(umask); umask 077',
-    '_ryssh_tmp=$(mktemp -d "${TMPDIR:-/tmp}/ryssh-zsh.XXXXXXXX") || exec "$SHELL" -il',
+    '_ryssh_tmp=$(mktemp -d "${TMPDIR:-/tmp}/ryssh-zsh.XXXXXXXX") || { ' + fallback + '; }',
     'export _ryssh_tmp _ryssh_set=${+ZDOTDIR} _ryssh_dir=${ZDOTDIR:-$HOME}',
   ];
   for (const name of ['zshenv', 'zprofile', 'zshrc']) {
@@ -44,13 +48,12 @@ function zshLauncher(token) {
       '  builtin printf "\\033]779;ryssh-' + token + ':edit:%s\\007" "$dir" > /dev/tty',
       '}',
       '_ryssh_editor_end() { builtin printf "\\033]779;ryssh-' + token + ':end\\007" > /dev/tty; }',
-      // Some themes miss a line-init notification. Intercept a Chinese query
-      // at actual ZLE submission before zsh parses the text as shell syntax.
+      // A custom widget can still place text in ZLE outside the desktop
+      // input path. Never turn shell-supplied text into an AI request.
       '_ryssh_accept() {',
       '  emulate -L zsh; setopt extendedglob',
       '  if [[ $CONTEXT == start && ${BUFFER##[[:space:]]#} == [一-鿿]* && $BUFFER != *$\'\\n\'* ]] && (( ${#BUFFER} <= 8192 )); then',
-      '    local encoded=$(builtin printf %s "$BUFFER" | command base64 | command tr -d "\\r\\n")',
-      '    builtin printf "\\033]781;ryssh-' + token + ':%s\\007" "$encoded" > /dev/tty',
+      '    builtin printf "\\n%s\\n" "这行中文已拦下，可按 ⌘I 在终端提问。" > /dev/tty',
       '    BUFFER=""',
       '  fi',
       '  zle _ryssh_saved_accept -- "$@"',
@@ -59,18 +62,37 @@ function zshLauncher(token) {
       'autoload -Uz add-zle-hook-widget',
       'add-zle-hook-widget line-finish _ryssh_editor_end && add-zle-hook-widget line-init _ryssh_editor_start',
     ].join('\n');
-    setup.push('builtin printf %s ' + quote(file) + ' > "$_ryssh_tmp/.' + name + '" || exec "$SHELL" -il');
+    setup.push('builtin printf %s ' + quote(file) + ' > "$_ryssh_tmp/.' + name + '" || { ' + fallback + '; }');
   }
   setup.push('umask "$umask_saved"; export ZDOTDIR=$_ryssh_tmp; exec "$SHELL" -il');
   const encoded = Buffer.from(setup.join('; ')).toString('base64');
   return 'exec "$SHELL" -fc "$(printf %s ' + encoded + ' | base64 -d)"';
 }
 
+function bashPromptHook(token) {
+  // Themes can rebuild PS1 on every prompt. Run after their hooks, and
+  // publish PWD directly so detection also works with promptvars disabled.
+  const end = quote(String.raw`\[\e]777;ryssh-${token}\a\]`);
+  return `_ryssh_mark_prompt() {
+  local status=$? end=${end} directory
+  directory=$(builtin printf %s "$PWD" | command base64 | command tr -d '\\r\\n')
+  builtin printf '\\033]780;ryssh-${token}\\007\\033]778;ryssh-${token}:%s\\007' "$directory"
+  PS1="\${PS1//"$end"/}$end"
+  return "$status"
+}
+if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+  PROMPT_COMMAND+=(_ryssh_mark_prompt)
+else
+  PROMPT_COMMAND="\${PROMPT_COMMAND-}"$'\\n'_ryssh_mark_prompt
+fi`;
+}
+
 export function querySessionCommand(promptToken) {
   // Mark the end of the primary prompt only for the requesting desktop
   // terminal. Readline excludes the marker from its column calculations.
   const marked = typeof promptToken === 'string' && /^[a-f0-9]{32}$/.test(promptToken);
-  const markPrompt = marked ? "PS1=" + quote(String.raw`\[\e]780;ryssh-${promptToken}\a\]`) + '"$PS1"' + quote(String.raw`\[\e]777;ryssh-${promptToken}\a\]\[\e]778;ryssh-${promptToken}:$(builtin printf %s "$PWD" | command base64 | command tr -d '\r\n')\a\]`) : '';
+  const fallback = (marked ? "printf '\\033]%s\\007' " + quote(plainShellEvent(promptToken)) + '; ' : '') +
+    'exec "${SHELL:-/bin/sh}" -l';
   // A login normally reads the first readable user profile; Ubuntu's
   // default .profile sources .bashrc for Bash. Bare HOME fixtures and users
   // with only .bashrc should also retain their usual interactive setup.
@@ -94,23 +116,23 @@ case "\${LC_ALL:-\${LC_CTYPE:-\${LANG:-C}}}" in
     builtin bind 'set output-meta on' 2>/dev/null ;;
 esac
 ${marked ? '' : legacyNotice}
-${markPrompt}
+${marked ? bashPromptHook(promptToken) : ''}
 `;
   // Packing our constant startup text keeps the SSH request on one line,
   // including when the user's login shell parses it with fish or csh.
   const encoded = Buffer.from(rc, 'utf8').toString('base64');
   // Older Bash reads at most fstat(fd).st_size for an rcfile. Fill the
   // anonymous here-string before exec so it cannot see an empty writer pipe.
-  const bashStart = 'startup=$(command printf %s ' + encoded + ' | command base64 -d) || exec "$BASH" -l; ' +
+  const bashStart = 'startup=$(command printf %s ' + encoded + ' | command base64 -d) || { ' + fallback + '; }; ' +
     'exec 9<<<"$startup"; exec "$BASH" --rcfile /dev/fd/9 -i';
   const launcher = [
     'case "${SHELL-}" in',
     '*/bash) if [ -x "$SHELL" ] && [ -d /dev/fd ] && command -v base64 >/dev/null 2>&1;',
     'then exec "$SHELL" -c ' + quote(bashStart) + '; fi ;;',
-    ...(marked ? ['*/zsh) ' + zshLauncher(promptToken) + ' ;;'] : []),
+    ...(marked ? ['*/zsh) if command -v base64 >/dev/null 2>&1; then ' + zshLauncher(promptToken, fallback) + '; fi ;;'] : []),
     marked ? '*) : ;;' : '*/sh|*/dash|*/ksh|*/zsh|*/fish|*/csh|*/tcsh) printf "%s\\n" "RySSH 已打开普通 SSH 会话。中文查询需要 Bash。" ;;',
     'esac;',
-    'exec "${SHELL:-/bin/sh}" -l',
+    fallback,
   ].join(' ');
   return 'sh -c ' + quote(launcher);
 }

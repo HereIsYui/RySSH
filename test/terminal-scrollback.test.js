@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 const run = promisify(execFile);
 const root = fileURLToPath(new URL('..', import.meta.url));
 const products = join(root, '.build/release');
-test('terminal scrollback retains the question, approved command, output and answer when SSH resumes', {
+test('Bash and zsh keep Chinese input, command review and results at the terminal prompt', {
   skip: process.platform !== 'darwin' || (!existsSync(join(products, 'SwiftTerm.o')) && 'Build the macOS desktop app first'),
 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'ryssh-scrollback-'));
@@ -27,7 +27,7 @@ test('terminal scrollback retains the question, approved command, output and ans
   const pinned = '/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk';
   const sdk = existsSync(pinned) ? pinned : (await run('xcrun', ['--show-sdk-path'])).stdout.trim();
   const arch = (await run('uname', ['-m'])).stdout.trim();
-  const sources = ['TerminalPane', 'SSHConnectionProgress', 'TerminalConversation', 'TerminalAIRequest', 'AIKeyVault', 'AIModelSettings', 'AICommandClient',
+  const sources = ['TerminalPane', 'TerminalDraft', 'SSHConnectionProgress', 'TerminalConversation', 'TerminalAIRequest', 'AIKeyVault', 'AIModelSettings', 'AICommandClient',
     'RemoteCommandResult', 'ReviewedCommandRunner', 'DeskStyle', 'Workspace', 'NativePanels', 'BatchPasswordStore', 'ServerInspection'];
   const binary = join(dir, 'fixture');
   await run('swiftc', ['-sdk', sdk, '-target', arch + '-apple-macosx14.0', '-I', products, join(products, 'SwiftTerm.o'),

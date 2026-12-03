@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { passwordEnvironment } from './ssh-passwords.js';
 import { emitConnectionEvent, runDesktopConnection } from './terminal-progress.js';
-import { querySessionCommand, supportsQuerySession } from './terminal-session.js';
+import { plainShellEvent, querySessionCommand, supportsQuerySession } from './terminal-session.js';
 
 export async function connectTerminal(host, verify, chineseQueries = false) {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('请从自己的交互终端连接。');
@@ -44,6 +44,7 @@ export async function connectTerminal(host, verify, chineseQueries = false) {
   if (enableQueries) args.push('-t');
   args.push('--', destination);
   if (enableQueries) args.push(querySessionCommand(process.env.RYSSH_PROMPT_TOKEN));
+  else if (desktop) process.stdout.write(`\x1b]${plainShellEvent(env.RYSSH_PROMPT_TOKEN)}\x07`);
   let result;
   if (reportProgress && !forks) {
     try { result = await runDesktopConnection(args, env, connectionToken); }

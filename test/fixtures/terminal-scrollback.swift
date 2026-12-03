@@ -29,12 +29,12 @@ struct ScrollbackFixture {
         func transcript() -> String {
             String(decoding: view.getTerminal().getBufferAsData(), as: UTF8.self).replacingOccurrences(of: "\u{0}", with: "")
         }
-        func until(_ predicate: () -> Bool) async throws {
+        func until(file: StaticString = #file, line: UInt = #line, _ predicate: () -> Bool) async throws {
             for _ in 0..<250 {
                 if predicate() { return }
                 try await Task.sleep(for: .milliseconds(20))
             }
-            fatalError("Unexpected terminal record: " + transcript())
+            fatalError("Unexpected terminal record: " + transcript(), file: file, line: line)
         }
         let suite = "local.ryssh.test." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
@@ -44,8 +44,9 @@ struct ScrollbackFixture {
         try settings.save(baseURL: CommandLine.arguments[1], model: "fixture", newKey: "")
         let host = Host(name: "fixture", alias: "test", hostname: nil, username: nil, identityFile: nil,
                         configFile: nil, port: nil, auth: "key", services: [])
-        var executions = 0
+        var executions = 0, questions = [String]()
         view.onQuestion = { text, directory in
+            questions.append(text)
             precondition(directory == home + "/work-phone-backups", "Incorrect cwd: " + (directory ?? "nil"))
             let exchange = TerminalConversation(terminal: view, host: host, endpoint: "test", directory: directory,
                 settings: settings, inspect: { _ in fatalError("Unexpected inspection") },
@@ -57,12 +58,14 @@ struct ScrollbackFixture {
             view.beginConversation(exchange, question: text)
         }
         let question = "查一下这个目录的磁盘占用"
-        func ask() {
-            view.insertText(question, replacementRange: NSRange(location: NSNotFound, length: 0))
-            let field = view.subviews.compactMap { $0 as? NSTextField }.first!
-            let editor = window.fieldEditor(true, for: field) as! NSTextView
-            editor.string = question
-            precondition(view.control(field, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:))))
+        let insertion = NSRange(location: NSNotFound, length: 0)
+        func enter() { view.doCommand(by: #selector(NSResponder.insertNewline(_:))) }
+        func type(_ text: String) { view.insertText(text, replacementRange: insertion) }
+        func draftLine() -> String {
+            let term = view.getTerminal()
+            let row = term.getCursorLocation().y
+            return term.getLine(row: row)?.translateToString(trimRight: true, skipNullCellsFollowingWide: true,
+                                                               characterProvider: term.getCharacter(for:)) ?? ""
         }
         func press(_ key: String) {
             let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
@@ -80,7 +83,36 @@ struct ScrollbackFixture {
         press("n")
         try await until { view.conversation == nil && view.atPrompt }
         precondition(transcript().contains("已取消") && executions == 0)
-        ask()
+        let promptBeforeDraft = transcript()
+        // Exercise the paste dispatch directly without touching the system clipboard.
+        precondition(view.routeChinese("尚未提交\r\n另一行\n", pasted: true))
+        precondition(draftLine().split(whereSeparator: \.isWhitespace).suffix(3) == ["qa$", "尚未提交", "另一行"]
+                     && questions.count == 1, "Unexpected pasted draft: " + draftLine())
+        type(String(repeating: "较长的中文", count: 30) + "行尾")
+        precondition(transcript().contains("行尾") && window.firstResponder === view)
+        view.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        precondition(transcript() == promptBeforeDraft && window.firstResponder === view)
+        type("查😀行")
+        view.setMarkedText("yi", selectedRange: NSRange(location: 2, length: 0),
+                           replacementRange: NSRange(location: 1, length: 2))
+        type("一")
+        precondition(draftLine().contains("qa$ 查一行"), "Incorrect IME replacement: " + draftLine())
+        view.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        // Input methods deliver marked text and several committed fragments.
+        // Every fragment stays at the shell prompt, even while the IME is active.
+        let cursor = view.getTerminal().getCursorLocation()
+        let marked = NSRange(location: 3, length: 0)
+        view.setMarkedText("cha", selectedRange: marked, replacementRange: insertion)
+        precondition(view.hasMarkedText() && view.conversation == nil && draftLine().contains("qa$ cha"))
+        type("查一下")
+        precondition(!view.hasMarkedText() && window.firstResponder === view)
+        precondition(!view.subviews.contains { $0 is NSTextField })
+        precondition(view.getTerminal().getCursorLocation().y == cursor.y)
+        precondition(draftLine().contains("qa$ 查一下"), "Misaligned draft: " + draftLine())
+        type("这个目陆")
+        view.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+        type("录的磁盘占用")
+        enter()
         try await until { transcript().components(separatedBy: "按 Y 执行").count == 3 }
         press("y")
         press("y")
@@ -91,29 +123,57 @@ struct ScrollbackFixture {
         view.send(source: view, data: Array("printf 'shell-%s\\n' resumed\r".utf8)[...])
         try await until { transcript().contains("shell-resumed") }
         try await until { view.atPrompt }
-        // A program reading stdin must still receive Chinese text literally.
-        view.send(source: view, data: Array("IFS= read -r reply; printf 'literal-%s\\n' \"$reply\"\r".utf8)[...])
-        view.insertText("你好", replacementRange: NSRange(location: NSNotFound, length: 0))
-        view.send(source: view, data: [13])
-        try await until { transcript().contains("literal-你好") && view.atPrompt }
+        // A foreground program can still receive a literal answer via Option-Return.
+        view.send(source: view, data: Array("IFS= read -r -s reply; printf 'literal-%s\\n' \"$reply\"\r".utf8)[...])
+        type("测试用隐藏文本")
+        precondition(!transcript().contains("测试用隐藏文本"))
+        let literalReturn = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.option], timestamp: 0,
+                                              windowNumber: window.windowNumber, context: nil, characters: "\r",
+                                              charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+        NSApplication.shared.sendEvent(literalReturn)
+        try await until { transcript().contains("literal-测试用隐藏文本") && view.atPrompt }
         precondition(view.conversation == nil)
-        if shell == "zsh" {
-            // The command outlasts the type-ahead window. ZLE must recover the
-            // locally entered sentence before treating it as an executable.
-            view.send(source: view, data: Array("sleep 0.8\r".utf8)[...])
-            view.insertText(question, replacementRange: NSRange(location: NSNotFound, length: 0))
-            view.send(source: view, data: [13])
-            try await until { view.subviews.contains { $0 is NSTextField } }
-            let field = view.subviews.compactMap { $0 as? NSTextField }.first!
-            let editor = window.fieldEditor(true, for: field) as! NSTextView
-            precondition(editor.string == question && view.conversation == nil)
-            precondition(view.control(field, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:))))
-            try await until { transcript().components(separatedBy: "按 Y 执行").count == 4 }
+        // Fullscreen programs own their alternate screen and ordinary Return.
+        let screen = "printf '\\033[?1049h'; IFS= read -r reply; printf '\\033[?1049lalt-%s\\n' \"$reply\"\r"
+        view.send(source: view, data: Array(screen.utf8)[...])
+        try await until { view.getTerminal().isCurrentBufferAlternate }
+        type("你好")
+        enter()
+        try await until { transcript().contains("alt-你好") && view.atPrompt }
+        // Chinese arguments to a normal shell command are still literal input.
+        type("printf 'argument-%s\\n' ")
+        type("中文文件名")
+        enter()
+        try await until { transcript().contains("argument-中文文件名") && view.atPrompt }
+        // Erasing an entire shell command and typing leading spaces as separate
+        // events must leave the empty editor available for a Chinese question.
+        for eraseWithCtrlU in [true, false] {
+            let count = questions.count
+            type("ls")
+            if eraseWithCtrlU {
+                view.send(source: view, data: [21])
+            } else {
+                view.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+                view.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+            }
+            type(" ")
+            type(question)
+            enter()
+            try await until { transcript().components(separatedBy: "按 Y 执行").count == count + 2 }
             press("n")
             try await until { view.conversation == nil && view.atPrompt }
         }
+        // A slow command on either shell outlasts the former 450ms type-ahead
+        // timer. The single Return must produce exactly one review at the next prompt.
+        view.send(source: view, data: Array("sleep 1\r".utf8)[...])
+        type(question)
+        enter()
+        try await until { transcript().components(separatedBy: "按 Y 执行").count == 6 }
+        press("n")
+        try await until { view.conversation == nil && view.atPrompt }
         let record = transcript()
         precondition(!record.contains("command not found"))
+        precondition(questions == Array(repeating: question, count: 5))
         for line in [question, "du -sh .", "408M  .", "退出码 0", "当前目录占用约 408M。", "shell-resumed"] {
             precondition(record.contains(line), "Missing transcript text: " + line)
         }
