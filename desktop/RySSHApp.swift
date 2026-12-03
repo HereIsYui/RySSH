@@ -5,6 +5,7 @@ import SwiftUI
 struct RySSHApp: App {
     @StateObject private var workspace = Workspace()
     @StateObject private var aiSettings = AIModelSettings()
+    @State private var requestedPasteLabel: String?
 
     init() {
         if CommandLine.arguments.dropFirst().first == "--ssh-credential" {
@@ -17,7 +18,7 @@ struct RySSHApp: App {
 
     var body: some Scene {
         Window("RySSH", id: "workspace") {
-            ConsoleView()
+            ConsoleView(requestedPasteLabel: $requestedPasteLabel)
                 .environmentObject(workspace)
                 .environmentObject(aiSettings)
                 .frame(minWidth: 900, minHeight: 560)
@@ -27,11 +28,18 @@ struct RySSHApp: App {
         .commands {
             CommandGroup(replacing: .newItem) { }
         }
+
+        Settings {
+            RySSHSettingsView(requestedPasteLabel: $requestedPasteLabel)
+                .environmentObject(workspace)
+                .environmentObject(aiSettings)
+        }
+        .windowResizability(.contentSize)
     }
 }
 
 private enum Page: Hashable {
-    case library, group(String), files, logins, session(UUID)
+    case library, group(String), files, session(UUID)
 }
 
 private enum SessionKind { case ssh, sftp }
@@ -46,15 +54,13 @@ private struct Session: Identifiable {
 }
 
 private enum Editor: Identifiable {
-    case host(Host?), group(ServerGroup?), termius, mcpConnection, aiSettings, aiAssistant
+    case host(Host?), group(ServerGroup?), termius, mcpConnection
     var id: String {
         switch self {
         case .host(let host): return "host-" + (host?.name ?? "")
         case .group(let group): return "group-" + (group?.name ?? "")
         case .termius: return "termius"
         case .mcpConnection: return "mcp-connection"
-        case .aiSettings: return "ai-settings"
-        case .aiAssistant: return "ai-assistant"
         }
     }
 }
@@ -87,6 +93,8 @@ private enum Remove: Identifiable {
 private struct ConsoleView: View {
     @StateObject private var panels = NativePanels()
     @EnvironmentObject private var workspace: Workspace
+    @Environment(\.openSettings) private var openSettings
+    @Binding var requestedPasteLabel: String?
     @State private var page: Page = .library
     @State private var workspacePage: Page = .library
     @State private var searches: [Page: String] = [:]
@@ -99,8 +107,6 @@ private struct ConsoleView: View {
     @State private var didLoad = false
 
     @AppStorage("ryssh.library.grid") private var gridLayout = true
-    @State private var openedLogins = false
-    @State private var requestedPasteLabel: String?
     @FocusState private var searchFocused: Bool
 
     private var showingSession: Bool {
@@ -116,14 +122,6 @@ private struct ConsoleView: View {
                 ZStack {
                     DeskPalette.canvas
                     pageBody
-                    if openedLogins {
-                        BatchLoginPane(requestedPasteLabel: $requestedPasteLabel)
-                            .opacity(page == .logins ? 1 : 0)
-                            .disabled(page != .logins)
-                            .allowsHitTesting(page == .logins)
-                            .accessibilityHidden(page != .logins)
-                            .zIndex(page == .logins ? 1 : -1)
-                    }
                     ForEach(sessions) { session in
                         let visible = page == .session(session.id)
                         sessionBody(session)
@@ -144,7 +142,6 @@ private struct ConsoleView: View {
         .onChange(of: page) { _, next in
             notice = nil
             searchFocused = false
-            if next == .logins { openedLogins = true }
             if !showingSession { workspacePage = next }
         }
         .sheet(item: $editor) { sheet in
@@ -153,8 +150,6 @@ private struct ConsoleView: View {
             case .group(let group): GroupEditor(group: group, onRename: groupRenamed).environmentObject(workspace)
             case .termius: TermiusImportPane().environmentObject(workspace)
             case .mcpConnection: MCPConnectionPane()
-            case .aiSettings: AIModelSettingsView()
-            case .aiAssistant: TerminalAIAssistant()
             }
         }
         .alert(item: $remove) { item in
@@ -184,7 +179,6 @@ private struct ConsoleView: View {
 
     @ViewBuilder private var pageBody: some View {
         switch page {
-        case .logins: EmptyView()
         case .files: library(title: "SFTP 文件", group: nil, filesOnly: true)
         case .library: library(title: "服务器", group: nil, filesOnly: false)
         case .group(let name):
@@ -306,10 +300,6 @@ private struct ConsoleView: View {
                     navigation("服务器", icon: "square.grid.2x2", target: .library)
                     navigation("SFTP 文件", icon: "folder", target: .files)
                     sidebarAction("MCP 连接", icon: "point.3.connected.trianglepath.dotted", sheet: .mcpConnection)
-                    navigation("批量配置登录", icon: "key", target: .logins)
-                    sidebarAction("AI 命令助手", icon: "sparkles", sheet: .aiAssistant)
-                    sidebarAction("AI 模型设置", icon: "slider.horizontal.3", sheet: .aiSettings)
-                        .keyboardShortcut(",", modifiers: .command)
                     HStack {
                         sidebarCaption("服务器分组")
                         Spacer()
@@ -333,6 +323,10 @@ private struct ConsoleView: View {
             }
             .scrollIndicators(.hidden)
             Rectangle().fill(DeskPalette.line).frame(height: 1).padding(.horizontal, 16)
+            SettingsLink {
+                sidebarActionLabel("设置", icon: "gearshape")
+            }
+            .buttonStyle(.plain).padding(.horizontal, 12).padding(.top, 6)
             HStack(spacing: 8) {
                 Image(systemName: "internaldrive")
                 Text("本机清单").font(.system(size: 12, weight: .medium))
@@ -354,16 +348,18 @@ private struct ConsoleView: View {
     }
 
     private func sidebarAction(_ title: String, icon: String, sheet: Editor) -> some View {
-        Button { editor = sheet } label: {
-            HStack(spacing: 11) {
-                Image(systemName: icon).font(.system(size: 14, weight: .medium)).frame(width: 18)
-                Text(title).font(.system(size: 13, weight: .medium))
-                Spacer(minLength: 2)
-            }
-            .foregroundStyle(DeskPalette.ink)
-            .padding(.horizontal, 10).frame(height: 35).contentShape(Rectangle())
+        Button { editor = sheet } label: { sidebarActionLabel(title, icon: icon) }
+            .buttonStyle(.plain)
+    }
+
+    private func sidebarActionLabel(_ title: String, icon: String) -> some View {
+        HStack(spacing: 11) {
+            Image(systemName: icon).font(.system(size: 14, weight: .medium)).frame(width: 18)
+            Text(title).font(.system(size: 13, weight: .medium))
+            Spacer(minLength: 2)
         }
-        .buttonStyle(.plain)
+        .foregroundStyle(DeskPalette.ink)
+        .padding(.horizontal, 10).frame(height: 35).contentShape(Rectangle())
     }
 
     private func navigation(_ title: String, icon: String, target: Page, count: Int? = nil) -> some View {
@@ -589,8 +585,8 @@ private struct ConsoleView: View {
                 Button("为同标签主机选择私钥文件…") { chooseKey(for: label) }
                 if workspace.hosts.contains(where: { $0.keyLabel == label && $0.auth == "key" && $0.hostname != nil && $0.identityFile == nil }) {
                     Button("为同标签主机粘贴私钥…") {
-                        page = .logins
                         requestedPasteLabel = label
+                        openSettings()
                     }
                 }
             }

@@ -16,6 +16,7 @@ test('desktop confirmation executes once, pins the recipient, retries interpreta
   const root = fileURLToPath(new URL('..', import.meta.url));
   execFileSync('swiftc', ['-sdk', sdk, '-o', fixture, 'desktop/TerminalAIRequest.swift', 'desktop/Workspace.swift',
     'desktop/ServerInspection.swift', 'desktop/ReviewedCommandRunner.swift', 'desktop/RemoteCommandResult.swift', 'desktop/AICommandClient.swift',
+    'desktop/TerminalCommandEvidence.swift', 'desktop/TerminalConversationMemory.swift',
     'desktop/AIKeyVault.swift', 'desktop/AIModelSettings.swift', 'desktop/BatchPasswordStore.swift', 'desktop/NativePanels.swift',
     'test/fixtures/reviewed-command-flow.swift'], { cwd: root });
   execFileSync(fixture, { timeout: 5000 });

@@ -55,6 +55,48 @@ struct CommandFixture {
             } catch { precondition(!error.localizedDescription.contains(token)) }
         }
 
+        let model = config("followup")
+        var tab = TerminalConversationMemory()
+        let otherTab = TerminalConversationMemory()
+        for index in 1...4 {
+            tab.record(for: model, question: "old-\(index)", answer: "ok")
+        }
+        tab.record(for: model, question: question, answer: "进程 postgres 占用最多。\(token)",
+                   command: topProcess, directory: "/srv/apps", result: output, apiKey: token)
+        let turns = tab.turns(for: model)
+        precondition(turns.count == 4 && turns.first?.question == "old-2")
+        precondition(otherTab.turns(for: model).isEmpty && tab.turns(for: config("different")).isEmpty)
+        precondition(tab.turns(for: AIModelConfiguration(baseURL: model.baseURL, model: "another")).isEmpty)
+        precondition(turns.last?.result?.truncated == true && turns.last?.answer.contains(token) == false)
+        let followup = try await AICommandClient.suggest(question: "它是哪个服务启动的？", settings: model, apiKey: token,
+                                                         history: turns, directory: "/srv/current")
+        precondition(followup.command == "ps -o ppid= -p 42")
+
+        let commandExamples = [
+            "docker login -p raw-cli-docker registry.example",
+            "/bin/podman --connection local login -u demo '-p' 'raw-cli-podman raw-cli-tail'",
+            "echo 'raw-cli-stdin' | docker login '--password-stdin' registry.example",
+            "podman login -praw-cli-attached",
+            "redis-cli -h 'cache;test' \"-a\" \"raw-cli-redis raw-cli-tail\" PING",
+            "valkey-cli -n 1 '--pass=raw-cli-valkey' PING",
+            "redis-cli -h localhost \\\n  -a raw-cli-continued PING",
+            "mysql --host localhost -praw-cli-mysql",
+            "sshpass -v -p 'raw-cli-ssh pass' ssh demo",
+            "fixture-check '--password' 'raw-cli-long raw-cli-tail'",
+            "du -a /srv", "docker run -p 8080:80 image", "redis-cli PING && du -a /tmp"
+        ]
+        let evidence = TerminalCommandEvidence(command: "podman login '--password' 'raw-cli-command raw-private argument'",
+                                               directory: "/srv/config", exitCode: 2,
+                                               output: "\u{1b}[31mfixture: line 43: syntax error\u{1b}[0m\r\nDB_PASSWORD=raw-db\n" +
+                                                "https://tester:raw-pass@localhost/\n" + commandExamples.joined(separator: "\n") +
+                                                "\n" + String(repeating: "测", count: 6000),
+                                               truncated: false)
+        let reason = try await AICommandClient.explainManual(question: "刚才为什么报错？", evidence: evidence,
+                                                             settings: config("manual"), apiKey: token)
+        precondition(reason.contains("43") && reason.contains("截取"))
+        tab.record(for: config("different"), question: "新模型", answer: "ok")
+        precondition(tab.turns(for: model).isEmpty)
+
         precondition(ServerInspection.match("看看这台服务器的状态") == .overview)
         precondition(ServerInspection.match(" 麻烦你帮我看一下 当前主机 的运行情况？ ") == .overview)
         precondition(ServerInspection.match("帮我看看磁盘还有多少") == .disk)

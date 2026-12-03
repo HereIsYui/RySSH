@@ -381,7 +381,7 @@ struct TermiusImportPane: View {
                         }
                     }
                 }
-                Text("可返回服务器清单查看分组，或到「批量配置登录」补齐密码和私钥。")
+                Text("可返回服务器清单查看分组，或到「设置 → 批量配置登录」补齐密码和私钥。")
                     .font(.callout).foregroundStyle(DeskPalette.muted)
             }
             .frame(maxWidth: .infinity, alignment: .leading)

@@ -100,3 +100,51 @@ test('desktop zsh reports its editor and directory after login themes replace th
   assert.doesNotMatch(result.stdout, /command not found/);
   assert.ok(!readdirSync(home).some(name => name.startsWith('ryssh-zsh.')));
 });
+
+test('manual shell records preserve the real exit status and exclude theme output and private history', t => {
+  const home = mkdtempSync(join(tmpdir(), 'ryssh-evidence-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  writeFileSync(join(home, '.bash_history'), 'echo unrelated-private-history\n', { mode: 0o600 });
+  writeFileSync(join(home, '.bash_profile'), "PS1='ryssh-fixture$ '; HISTCONTROL=ignoreboth; PROMPT_COMMAND='echo theme-$?'");
+  writeFileSync(join(home, '.zshrc'), [
+    "PROMPT='ryssh-fixture$ '",
+    'precmd() { echo theme-primary-$?; }',
+    '_fixture_precmd() { echo theme-$?; }',
+    'precmd_functions=(_fixture_precmd)',
+  ].join('\n'));
+  const token = 'cd'.repeat(16);
+  const prefix = '\x1b]783;ryssh-' + token + ':';
+  const driver = fileURLToPath(new URL('./fixtures/terminal-pty.py', import.meta.url));
+  const line = "printf 'fixture-%s\\n' issue >&2; (exit 7)";
+  const encoded = Buffer.from(line).toString('base64');
+  for (const shell of ['/bin/bash', '/bin/zsh'].filter(existsSync)) {
+    const run = spawnSync('python3', [driver, '/bin/sh', '-c', querySessionCommand(token)], {
+      env: { HOME: home, SHELL: shell, TERM: 'xterm-256color', PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8',
+        RYSSH_FIXTURE_EVIDENCE: '1' }, encoding: 'utf8', timeout: 10_000,
+    });
+    assert.equal(run.status, 0, run.stderr + run.stdout);
+    assert.ok(!run.stdout.includes(Buffer.from('echo unrelated-private-history').toString('base64')));
+    assert.ok(run.stdout.includes(prefix + 'start\x07fixture-issue\r\n'));
+    assert.ok(run.stdout.includes(prefix + 'end:7:' + encoded + '\x07'));
+    assert.ok(run.stdout.includes('theme-7\r\n'));
+    assert.ok(!run.stdout.includes(Buffer.from(' echo private-fixture').toString('base64')));
+    if (shell.endsWith('zsh')) {
+      assert.ok(run.stdout.includes('fixture-issue\r\n' + prefix + 'output-end\x07'));
+    } else {
+      assert.ok(run.stdout.includes(prefix + 'repeat:7:\x07'));
+    }
+  }
+});
+
+test('desktop evidence keeps one bounded command and excludes interactive input and credentials', {
+  skip: process.platform !== 'darwin',
+}, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ryssh-evidence-parser-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fixture = join(dir, 'fixture');
+  const compile = spawnSync('swiftc', ['desktop/TerminalCommandEvidence.swift', 'desktop/RemoteCommandResult.swift',
+    'test/fixtures/terminal-evidence.swift', '-o', fixture], { encoding: 'utf8' });
+  assert.equal(compile.status, 0, compile.stderr);
+  const result = spawnSync(fixture, [], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+});

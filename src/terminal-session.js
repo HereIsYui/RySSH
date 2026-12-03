@@ -37,17 +37,43 @@ function zshLauncher(token, fallback) {
     let file = load(name);
     if (name !== 'zshrc') file += resume;
     else file += [
+      '[[ ${HISTFILE-} != "$_ryssh_tmp/.zsh_history" ]] || HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history',
       'command rm -f -- "$_ryssh_tmp"/.{zshenv,zprofile,zshrc}; command rmdir -- "$_ryssh_tmp"',
       'unset _ryssh_tmp _ryssh_set _ryssh_dir',
-      '_ryssh_before_prompt() { builtin printf "\\033]780;ryssh-' + token + '\\007" > /dev/tty; }',
-      'autoload -Uz add-zsh-hook; add-zsh-hook precmd _ryssh_before_prompt',
+      '_ryssh_before_command() {',
+      '  _ryssh_command=$1; builtin printf "\\033]783;ryssh-' + token + ':start\\007" > /dev/tty',
+      '}',
+      // zsh draws the end-of-line mark before the user's precmd/theme hooks.
+      // Put a zero-width boundary there to exclude both from command output.
+      'if [[ -o promptpercent && -o promptsp && -o promptcr ]]; then',
+      '  PROMPT_EOL_MARK=$\'%{\\033]783;ryssh-' + token + ':output-end\\007%}\'"${PROMPT_EOL_MARK-%B%S%#%s%b}"',
+      'fi',
+      '_ryssh_before_prompt() {',
+      '  local code=$? encoded=',
+      '  if [[ -n $_ryssh_command && $_ryssh_command != [[:space:]]* && $_ryssh_command != *$\'\\n\'* ]] && (( ${#_ryssh_command} <= 2048 )); then',
+      '    encoded=$(builtin printf %s "$_ryssh_command" | command base64 | command tr -d "\\r\\n")',
+      '  fi',
+      '  _ryssh_command=',
+      '  builtin printf "\\033]783;ryssh-' + token + ':end:%s:%s\\007\\033]780;ryssh-' + token + '\\007" "$code" "$encoded" > /dev/tty',
+      '  return "$code"',
+      '}',
+      'autoload -Uz add-zsh-hook; add-zsh-hook preexec _ryssh_before_command',
+      'precmd_functions=(_ryssh_before_prompt ${precmd_functions[@]})',
       '_ryssh_editor_start() {',
       '  emulate -L zsh',
       '  [[ $CONTEXT == start && -z $BUFFER ]] || return 0',
       '  local dir=$(builtin printf %s "$PWD" | command base64 | command tr -d "\\r\\n")',
       '  builtin printf "\\033]779;ryssh-' + token + ':edit:%s\\007" "$dir" > /dev/tty',
       '}',
-      '_ryssh_editor_end() { builtin printf "\\033]779;ryssh-' + token + ':end\\007" > /dev/tty; }',
+      '_ryssh_editor_end() {',
+      // A parse error never reaches preexec. Only the top-level editor's
+      // completed single line is eligible, never vared or continued input.
+      '  _ryssh_command=',
+      '  if [[ $CONTEXT == start && -z $PREBUFFER && -n $BUFFER && $BUFFER != [[:space:]]* && $BUFFER != *$\'\\n\'* ]] && (( ${#BUFFER} <= 2048 )); then',
+      '    _ryssh_command=$BUFFER',
+      '  fi',
+      '  builtin printf "\\033]779;ryssh-' + token + ':end\\007" > /dev/tty',
+      '}',
       // A custom widget can still place text in ZLE outside the desktop
       // input path. Never turn shell-supplied text into an AI request.
       '_ryssh_accept() {',
@@ -73,17 +99,44 @@ function bashPromptHook(token) {
   // Themes can rebuild PS1 on every prompt. Run after their hooks, and
   // publish PWD directly so detection also works with promptvars disabled.
   const end = quote(String.raw`\[\e]777;ryssh-${token}\a\]`);
-  return `_ryssh_mark_prompt() {
+  return `_ryssh_history_ready=
+_ryssh_finish_command() {
+  local code=$? entry encoded= line serial tag=end
+  entry=$(HISTTIMEFORMAT= builtin history 1)
+  if [[ $entry =~ ^[[:blank:]]*([0-9]+)[*\\ ][[:blank:]](.*)$ ]]; then
+    serial=\${BASH_REMATCH[1]} line=\${BASH_REMATCH[2]}
+    if [[ -o history && $_ryssh_history_ready == 1 && $line != [[:space:]]* && $line != *$'\\n'* ]] && (( \${#line} <= 2048 )); then
+      if [[ $serial != "\${_ryssh_previous_history-}" ]]; then
+        encoded=$(builtin printf %s "$line" | command base64 | command tr -d '\\r\\n')
+      elif [[ :\${HISTCONTROL-}: == *:ignoredups:* || :\${HISTCONTROL-}: == *:ignoreboth:* ]]; then
+        # Compare the last local record with the visible submitted line.
+        # Never retransmit a previous command from the user's history file.
+        tag=repeat
+      fi
+    fi
+    _ryssh_previous_history=$serial
+  fi
+  _ryssh_history_ready=1
+  builtin printf '\\033]783;ryssh-${token}:%s:%s:%s\\007' "$tag" "$((code & 255))" "$encoded" > /dev/tty
+  return "$code"
+}
+_ryssh_mark_prompt() {
   local status=$? end=${end} directory
   directory=$(builtin printf %s "$PWD" | command base64 | command tr -d '\\r\\n')
   builtin printf '\\033]780;ryssh-${token}\\007\\033]778;ryssh-${token}:%s\\007' "$directory"
   PS1="\${PS1//"$end"/}$end"
+  _ryssh_command_armed=1
   return "$status"
 }
+if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then
+  PS0=\${PS0-}$'\\033]783;ryssh-${token}:start\\007'
+elif [[ -z $(trap -p DEBUG) ]]; then
+  trap 'if [[ $_ryssh_command_armed == 1 ]]; then _ryssh_command_armed=; builtin printf "\\033]783;ryssh-${token}:start\\007" > /dev/tty; fi' DEBUG
+fi
 if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
-  PROMPT_COMMAND+=(_ryssh_mark_prompt)
+  PROMPT_COMMAND=(_ryssh_finish_command "\${PROMPT_COMMAND[@]}" _ryssh_mark_prompt)
 else
-  PROMPT_COMMAND="\${PROMPT_COMMAND-}"$'\\n'_ryssh_mark_prompt
+  PROMPT_COMMAND=_ryssh_finish_command$'\\n'"\${PROMPT_COMMAND-}"$'\\n'_ryssh_mark_prompt
 fi`;
 }
 

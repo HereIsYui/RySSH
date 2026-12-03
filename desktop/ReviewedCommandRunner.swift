@@ -81,8 +81,8 @@ enum ReviewedCommandRunner {
         }
     }
 
-    private static func validate(_ command: String) throws {
-        guard !command.trimmingCharacters(in: .whitespaces).isEmpty, command.utf8.count <= 4096,
+    static func validate(_ command: String, allowBlank: Bool = false) throws {
+        guard allowBlank || !command.trimmingCharacters(in: .whitespaces).isEmpty, command.utf8.count <= 4096,
               !command.unicodeScalars.contains(where: { c in
                   if c.properties.isDefaultIgnorableCodePoint || c.value == 0x2800 { return true }
                   switch c.properties.generalCategory {

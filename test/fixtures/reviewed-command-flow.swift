@@ -60,5 +60,40 @@ struct ReviewedCommandFixture {
         while !finished { await Task.yield() }
         guard case .execution(.failed) = request.phase else { fatalError("late result accepted") }
         precondition(interpretations == 2)
+
+        request.reset(to: .execution(.review(plan)))
+        request.beginEditing(plan.id)
+        request.execute(plan.id, host: host, model: model, run: run, explain: explain)
+        for invalid in [" ", "ls\npwd", "ls\u{202e}", String(repeating: "a", count: 4097)] {
+            do { try request.submitEdit(plan.id, command: invalid); fatalError("Invalid edit accepted") }
+            catch {}
+        }
+        guard case .execution(.editing) = request.phase else { fatalError("Ran an unfinished edit") }
+        let editedCommand = "ps -o pid,comm,rss | head -20"
+        try! request.submitEdit(plan.id, command: editedCommand)
+        guard case .execution(.review(let edited)) = request.phase,
+              edited.wasEdited, edited.id != plan.id, edited.command == editedCommand,
+              edited.host == host, edited.model == model else { fatalError("Missing revised review ticket") }
+        let revisedRun: @MainActor (Host, String) async throws -> RemoteCommandResult = { target, command in
+            precondition(target == host && command == editedCommand)
+            runs += 1
+            return result
+        }
+        let revisedExplain: TerminalAIRequest.Explain = { pinned, _ in
+            precondition(pinned.command == editedCommand && pinned.id == edited.id)
+            return "已执行修改后的命令"
+        }
+        request.execute(plan.id, host: host, model: model, run: revisedRun, explain: revisedExplain)
+        request.execute(edited.id, host: host, model: changed, run: revisedRun, explain: revisedExplain)
+        guard case .execution(.review) = request.phase, runs == 1 else { fatalError("Stale approval ran") }
+        request.execute(edited.id, host: host, model: model, run: revisedRun, explain: revisedExplain)
+        request.execute(edited.id, host: host, model: model, run: revisedRun, explain: revisedExplain)
+        while request.sending { await Task.yield() }
+        precondition(runs == 2)
+        request.reset(to: .execution(.review(plan)))
+        request.beginEditing(plan.id)
+        request.leaveSession()
+        try! request.submitEdit(plan.id, command: editedCommand)
+        guard case .idle = request.phase else { fatalError("Accepted an edit after leaving the session") }
     }
 }

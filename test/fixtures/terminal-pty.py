@@ -34,6 +34,12 @@ try:
     if "RYSSH_FIXTURE_DIR" in os.environ:
         os.write(terminal, b'cd "$RYSSH_FIXTURE_DIR"\n')
         read_until("ryssh-fixture$ ")
+    if "RYSSH_FIXTURE_EVIDENCE" in os.environ:
+        for _ in range(2):
+            os.write(terminal, b"printf 'fixture-%s\\n' issue >&2; (exit 7)\n")
+            read_until("ryssh-fixture$ ")
+        os.write(terminal, b" echo private-fixture\n")
+        read_until("ryssh-fixture$ ")
     os.write(terminal, "服务器状态\n".encode())
     read_until("ryssh-fixture$ ")
     os.write(terminal, "帮我看看磁盘还有多少\n".encode())

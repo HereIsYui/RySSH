@@ -10,6 +10,7 @@ final class TerminalAIRequest: ObservableObject {
         let explanation: String
         let host: Host
         let model: AIModelConfiguration
+        var wasEdited = false
     }
 
     struct Captured {
@@ -23,6 +24,7 @@ final class TerminalAIRequest: ObservableObject {
 
     enum Execution {
         case review(CommandPlan)
+        case editing(CommandPlan)
         case running(CommandPlan)
         case failed(CommandPlan, String)
         case captured(Captured, Interpretation)
@@ -68,7 +70,8 @@ final class TerminalAIRequest: ObservableObject {
         self.phase = phase
     }
 
-    func submit(using settings: AIModelSettings, target: Host? = nil) {
+    func submit(using settings: AIModelSettings, target: Host? = nil, history: [TerminalHistoryTurn] = [],
+                directory: String? = nil, evidence: TerminalCommandEvidence? = nil) {
         let prompt = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sending, !prompt.isEmpty else { return }
         guard let configuration = settings.configuration else { return }
@@ -86,8 +89,15 @@ final class TerminalAIRequest: ObservableObject {
         pending = Task { [weak self] in
             guard !Task.isCancelled else { return }
             do {
+                if let evidence {
+                    let text = try await AICommandClient.explainManual(question: prompt, evidence: evidence,
+                                                                        history: history, settings: configuration, apiKey: key)
+                    self?.finish(.answer(AICommandSuggestion(explanation: text, command: nil, inspection: nil)), id: id)
+                    return
+                }
                 let reply = try await AICommandClient.suggest(question: prompt, settings: configuration,
-                                                              apiKey: key, allowInspection: target != nil)
+                                                              apiKey: key, allowInspection: target != nil,
+                                                              history: history, directory: directory)
                 guard !Task.isCancelled else { return }
                 if target != nil, let kind = reply.inspection {
                     self?.finish(.inspection(.review(kind, UUID())), id: id)
@@ -103,6 +113,21 @@ final class TerminalAIRequest: ObservableObject {
                 self?.finish(.failed(error.localizedDescription), id: id)
             }
         }
+    }
+
+    func beginEditing(_ id: UUID) {
+        guard case .execution(.review(let plan)) = phase, plan.id == id else { return }
+        reset(to: .execution(.editing(plan)))
+    }
+
+    func submitEdit(_ id: UUID, command: String) throws {
+        guard case .execution(.editing(let plan)) = phase, plan.id == id else { return }
+        try ReviewedCommandRunner.validate(command)
+        // The explanation described the original command. The new ticket covers only
+        // the exact line the user has just edited and still needs a separate Y.
+        let revised = CommandPlan(question: plan.question, command: command, explanation: "",
+                                  host: plan.host, model: plan.model, wasEdited: true)
+        reset(to: .execution(.review(revised)))
     }
 
     func execute(_ id: UUID, host: Host, model: AIModelConfiguration?,
@@ -169,7 +194,7 @@ final class TerminalAIRequest: ObservableObject {
             reset(to: .execution(.failed(plan, "会话已切换或断开，执行结果未知。")))
         case .execution(.captured(let captured, .loading)):
             reset(to: .execution(.captured(captured, .failed("会话已切换或断开，解读已中止。"))))
-        case .loading, .inspection(.running), .inspection(.review), .execution(.review): reset()
+        case .loading, .inspection(.running), .inspection(.review), .execution(.review), .execution(.editing): reset()
         default: break
         }
     }

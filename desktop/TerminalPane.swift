@@ -130,7 +130,9 @@ struct TerminalPane: View {
     private var queryHelp: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("在终端里用中文提问").font(.headline)
-            Text("在 Bash 或 zsh 的空白提示符输入以中文开头的问题，按回车预览命令。按 Y 执行，按 N 取消。英文开头的问题或普通 SSH 会话可按 ⌘I 提问。等待提示符时，按 ⌥↩ 可将这行文字直接发给前台程序。")
+            Text("命令报错后，在 Bash 或 zsh 的空白提示符问「刚才为什么报错？」。同一个 SSH 标签里可以接着追问。需要运行新命令时，按 E 修改，回车核对，按 Y 执行。")
+                .font(.callout)
+            Text("用英文或在普通 SSH 会话中提问可按 ⌘I。等待提示符时，按 ⌥↩ 可将输入的原文交给前台程序。")
                 .font(.callout)
             Divider()
             if ended != nil {
@@ -175,11 +177,12 @@ struct TerminalPane: View {
 }
 
 enum TerminalQuestionState {
-    case editing, waiting, submitted
+    case editing, editingCommand, waiting, submitted
 
     var hint: String {
         switch self {
         case .editing: "提问中 · ↩ 预览 · Esc 取消"
+        case .editingCommand: "编辑命令 · ↩ 重新预览 · Esc 取消"
         case .waiting: "等待提示符 · ↩ 暂存问题 · ⌥↩ 发送原文"
         case .submitted: "问题已暂存 · 等待提示符 · Esc 取消"
         }
@@ -198,6 +201,12 @@ final class SessionTerminalView: LocalProcessTerminalView {
     var isSelected = true
     var readyForQuestions = true
     let promptToken = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    private lazy var manualCapture = TerminalCommandCapture(token: promptToken)
+    private weak var submittedPromptLine: BufferLine?
+    private var submittedPromptColumn = 0
+    private var multilineSubmission = false
+    var lastManualCommand: TerminalCommandEvidence? { manualCapture.last }
+    var manualCommandGeneration: Int { manualCapture.generation }
     let connectionToken = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     var onConnectionEvent: ((String) -> Void)?
     // Keep only the shape of text typed on the remote line, never its contents.
@@ -218,6 +227,10 @@ final class SessionTerminalView: LocalProcessTerminalView {
     var onQuestion: ((String, String?) -> Void)?
     private(set) var currentDirectory: String?
     private(set) var conversation: TerminalConversation?
+    var conversationMemory = TerminalConversationMemory()
+    // A newer manual submission supersedes this result, even if that
+    // submission was interactive and cannot be captured.
+    var lastReviewed: (generation: Int, model: AIModelConfiguration, outcome: TerminalCommandOutcome)?
     private var keyMonitor: Any?
     private var savedLines = [BufferLine]()
     private var savedColumn = 0
@@ -274,6 +287,7 @@ final class SessionTerminalView: LocalProcessTerminalView {
             let queued = deferredSSH
             deferredSSH.removeAll()
             super.dataReceived(slice: queued[...])
+            manualCapture.receive(queued[...])
         }
     }
 
@@ -288,6 +302,7 @@ final class SessionTerminalView: LocalProcessTerminalView {
         let editing = draft != nil || hasMarkedText()
         if editing { draftDisplay.erase(in: getTerminal()) }
         super.dataReceived(slice: slice)
+        manualCapture.receive(slice)
         resolvePromptInput()
         if editing {
             if getTerminal().isCurrentBufferAlternate { discardQuestion(); unmarkText() }
@@ -298,9 +313,24 @@ final class SessionTerminalView: LocalProcessTerminalView {
     func consumeReviewKey(_ event: NSEvent) -> Bool {
         guard let conversation, isSelected, let window, window.firstResponder === self,
               event.window === window, !event.modifierFlags.contains(.command) else { return false }
-        guard !event.isARepeat else { return true }
         let flags = event.modifierFlags.intersection([.control, .command, .option])
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        // Let NSTextInputClient compose, move the caret, paste and repeat keys
+        // in the same terminal cells as a question. Only the editor receives them.
+        if draft?.commandID != nil {
+            if !hasMarkedText(), event.keyCode == 53 || (key == "c" && flags == [.control]) {
+                conversation.handle("escape")
+                return true
+            }
+            if flags.contains(.option) {
+                // SwiftTerm normally emits ESC then the letter for Option-letter.
+                // Keep both parts local, even if ESC would close the editor.
+                interpretKeyEvents([event])
+                return true
+            }
+            return false
+        }
+        guard !event.isARepeat else { return true }
         if event.keyCode == 53 || (key == "c" && flags == [.control]) { conversation.handle("escape") }
         else if flags.isEmpty { conversation.handle(key) }
         return true
@@ -387,6 +417,11 @@ final class SessionTerminalView: LocalProcessTerminalView {
     }
 
     private func submitDraft(_ line: QuestionDraft) {
+        if let id = line.commandID {
+            discardQuestion()
+            conversation?.reviewEdits(id, command: line.before + line.after)
+            return
+        }
         let question = (line.before + line.after).trimmingCharacters(in: .whitespacesAndNewlines)
         discardQuestion()
         if !question.isEmpty { onQuestion?(question, line.directory) }
@@ -398,8 +433,12 @@ final class SessionTerminalView: LocalProcessTerminalView {
         var directory: String?
         var waiting = false
         var submitted = false
+        var commandID: UUID?
 
-        var state: TerminalQuestionState { waiting ? (submitted ? .submitted : .waiting) : .editing }
+        var state: TerminalQuestionState {
+            if commandID != nil { return .editingCommand }
+            return waiting ? (submitted ? .submitted : .waiting) : .editing
+        }
     }
     private var draft: QuestionDraft? {
         didSet {
@@ -416,6 +455,16 @@ final class SessionTerminalView: LocalProcessTerminalView {
         }
     }
     private let draftDisplay = TerminalDraftDisplay()
+
+    func editCommand(_ command: String, id: UUID) {
+        guard isSelected, process.running, conversation != nil else { return }
+        draft = QuestionDraft(before: command, commandID: id)
+        redrawDraft()
+    }
+
+    private var acceptsTextInput: Bool {
+        isSelected && (conversation == nil || draft?.commandID != nil)
+    }
 
     func editQuestion(_ initial: String, waiting: Bool = false) {
         guard isSelected, let window, process.running, conversation == nil else { return }
@@ -474,7 +523,8 @@ final class SessionTerminalView: LocalProcessTerminalView {
             } else { submitDraft(line) }
             return true
         case [27], [3]:
-            discardQuestion()
+            if line.commandID != nil { conversation?.cancel() }
+            else { discardQuestion() }
             return true
         case [8], [127]:
             _ = line.before.popLast()
@@ -495,11 +545,8 @@ final class SessionTerminalView: LocalProcessTerminalView {
         default:
             guard let text = String(bytes: data, encoding: .utf8),
                   !text.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return true }
-            guard line.before.utf8.count + line.after.utf8.count + data.count <= Self.maxQuestionBytes else {
-                NSSound.beep()
-                return true
-            }
-            line.before += text
+            insertDraftText(text, replacing: nil)
+            return true
         }
         line.submitted = false
         draft = line
@@ -536,6 +583,23 @@ final class SessionTerminalView: LocalProcessTerminalView {
             self?.onConnectionEvent?(String(payload.dropFirst(connectionPrefix.count)))
         }
         let marker = Array(("ryssh-" + promptToken).utf8)
+        let commandStart = Array(("ryssh-" + promptToken + ":start").utf8)
+        let repeatedCommand = Array(("ryssh-" + promptToken + ":repeat:").utf8)
+        getTerminal().registerOscHandler(code: 783) { [weak self] bytes in
+            guard let self, bytes.elementsEqual(commandStart) || bytes.starts(with: repeatedCommand),
+                  let line = self.submittedPromptLine else { return }
+            // Readline has echoed the accepted line before the shell emits this
+            // marker. Parser diagnostics may already occupy the following rows.
+            let term = self.getTerminal(), row = term.getCursorLocation().y - 1
+            if row >= 0, (0...row).contains(where: { term.getLine(row: $0) === line }),
+               self.submittedPromptColumn < line.count,
+               line.translateToString(trimRight: true, startCol: line.count - 1).isEmpty {
+                self.manualCapture.visibleCommand(line.translateToString(trimRight: true,
+                    startCol: self.submittedPromptColumn, skipNullCellsFollowingWide: true,
+                    characterProvider: term.getCharacter(for:)))
+            }
+            self.submittedPromptLine = nil
+        }
         getTerminal().registerOscHandler(code: 780) { [weak self] bytes in
             guard let self, bytes.elementsEqual(marker) else { return }
             let term = self.getTerminal()
@@ -583,7 +647,7 @@ final class SessionTerminalView: LocalProcessTerminalView {
     }
 
     override func send(source: TerminalView, data: ArraySlice<UInt8>) {
-        guard isSelected, conversation == nil else { return }
+        guard acceptsTextInput else { return }
         if data.elementsEqual([13]) || data.elementsEqual([10]) {
             if hasMarkedText() || (imeReturnEvent != nil && imeReturnEvent === NSApp.currentEvent) { return }
         }
@@ -601,6 +665,20 @@ final class SessionTerminalView: LocalProcessTerminalView {
     }
 
     private func forward(_ data: ArraySlice<UInt8>) {
+        if !editorReady {
+            manualCapture.discard()
+        } else {
+            if data.dropLast().contains(where: { $0 == 10 || $0 == 13 }) { multilineSubmission = true }
+            if let last = data.last, last == 13 || last == 10 {
+                if data.count > 1 || shellWhitespace == nil || !blankShellLine {
+                    submittedPromptLine = promptLine
+                    submittedPromptColumn = promptColumn
+                    manualCapture.submitted(in: currentDirectory,
+                        allowCapture: !multilineSubmission && receivedDirectory && !getTerminal().isCurrentBufferAlternate)
+                }
+                multilineSubmission = false
+            } else if data.elementsEqual([3]) { multilineSubmission = false }
+        }
         if editorReady, promptLine == nil, shellWhitespace?.isEmpty == true {
             // ZLE announces editor state before its theme finishes drawing.
             // Record the final prompt cell before sending the first keystroke.
@@ -669,7 +747,7 @@ final class SessionTerminalView: LocalProcessTerminalView {
     }
 
     override func setMarkedText(_ value: Any, selectedRange: NSRange, replacementRange: NSRange) {
-        guard isSelected, conversation == nil else { return }
+        guard acceptsTextInput else { return }
         let next = (value as? NSAttributedString) ?? NSAttributedString(string: value as? String ?? "")
         guard next.length > 0 else { unmarkText(); return }
         let replacement = committedRange(for: replacementRange)
@@ -725,8 +803,16 @@ final class SessionTerminalView: LocalProcessTerminalView {
             NSSound.beep()
             return
         }
+        let chunk: String
+        if draft?.commandID != nil {
+            // Reject a multiline paste in full. Rewriting it could produce a
+            // different shell command from the text the user intended.
+            do { try ReviewedCommandRunner.validate(parts.before + text + parts.after, allowBlank: true) }
+            catch { NSSound.beep(); return }
+            chunk = text
+        } else { chunk = Self.draftText(text) }
         draftEdited()
-        draft?.before = parts.before + Self.draftText(text)
+        draft?.before = parts.before + chunk
         draft?.after = parts.after
         redrawDraft()
     }
@@ -737,7 +823,7 @@ final class SessionTerminalView: LocalProcessTerminalView {
             imeReturnEvent = event
         }
         unmarkText()
-        guard conversation == nil, let text = (value as? NSAttributedString)?.string ?? (value as? String) else { return }
+        guard acceptsTextInput, let text = (value as? NSAttributedString)?.string ?? (value as? String) else { return }
         if draft != nil {
             insertDraftText(text, replacing: replacement)
         } else if !routeChinese(text, pasted: false) {
@@ -746,7 +832,7 @@ final class SessionTerminalView: LocalProcessTerminalView {
     }
 
     override func paste(_ sender: Any) {
-        guard conversation == nil, let text = NSPasteboard.general.string(forType: .string) else { return }
+        guard acceptsTextInput, let text = NSPasteboard.general.string(forType: .string) else { return }
         if draft != nil {
             let replacement = committedRange(for: NSRange(location: NSNotFound, length: 0))
             unmarkText()

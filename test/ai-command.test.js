@@ -33,6 +33,7 @@ test('native AI client validates suggestions and sends bounded command evidence 
   const sdk = existsSync(pinned) ? pinned : (await execute('xcrun', ['--show-sdk-path'])).stdout.trim();
   const root = fileURLToPath(new URL('..', import.meta.url));
   await execute('swiftc', ['-sdk', sdk, '-o', executable, 'desktop/AICommandClient.swift', 'desktop/RemoteCommandResult.swift',
+    'desktop/TerminalCommandEvidence.swift', 'desktop/TerminalConversationMemory.swift',
     'desktop/AIKeyVault.swift', 'desktop/AIModelSettings.swift', 'desktop/ServerInspection.swift', 'test/fixtures/ai-command.swift'], { cwd: root });
 
   let forwarded = 0;
@@ -71,6 +72,12 @@ test('native AI client validates suggestions and sends bounded command evidence 
     if (Object.hasOwn(unsafe, mode)) command = unsafe[mode];
     if (mode === 'leaked-explanation') explanation = 'fake-model-key-42';
     if (mode === 'clarify') { explanation = '你要查看哪个服务？'; command = null; }
+    if (mode === 'followup') {
+      const input = JSON.parse(JSON.parse(body).messages[1].content);
+      const process = /^(\d+) postgres /m.exec(input.previousTurns?.at(-1)?.result?.stdout);
+      explanation = process ? '查看该进程的父进程。' : '请提供进程号。';
+      command = process ? 'ps -o ppid= -p ' + process[1] : null;
+    }
     let content = JSON.stringify(mode === 'missing' ? { explanation } : { explanation, command });
     if (['plan', 'mixed-plan', 'unknown-plan', 'global-plan'].includes(mode)) {
       content = JSON.stringify({ explanation: '模型生成的预览', inspection: mode === 'unknown-plan' ? 'delete' : 'disk',
@@ -80,6 +87,7 @@ test('native AI client validates suggestions and sends bounded command evidence 
     if (mode === 'invalid') content = 'PRIVATE-DIAGNOSTIC';
     if (mode === 'report') content = '进程 postgres（PID 42）占用约 960 MiB。';
     if (mode === 'report-failed') content = '命令失败，ps 不支持该选项。';
+    if (mode === 'manual') content = '检查失败，第 43 行存在语法错误。';
     if (mode === 'report-tool') content = '解读时不应调用工具';
     if (mode === 'report-empty') content = '';
     const message = { role: 'assistant', content };
@@ -100,6 +108,37 @@ test('native AI client validates suggestions and sends bounded command evidence 
     assert.equal(body.model, 'local-fixture');
     assert.equal(body.messages.length, 2);
     assert.equal(body.messages[0].role, 'system');
+    if (mode === 'manual' || mode === 'followup') {
+      const payload = JSON.parse(body.messages[1].content);
+      assert.equal(body.messages[1].role, 'user');
+      assert.doesNotMatch(JSON.stringify(payload), /raw-(?:private|example|token|link|secret|db|api|pass)|fake-model-key-42|\uFFFD/);
+      if (mode === 'manual') {
+        assert.doesNotMatch(JSON.stringify(payload), /raw-cli/);
+        assert.equal(payload.command, '[已隐藏包含凭据的命令]');
+        assert.equal(payload.output.match(/已隐藏包含凭据的命令/g)?.length, 10);
+        assert.match(payload.output, /du -a \/srv\ndocker run -p 8080:80 image\nredis-cli PING && du -a \/tmp/);
+        assert.equal(payload.question, '刚才为什么报错？');
+        assert.equal(payload.directory, '/srv/config');
+        assert.equal(payload.exitCode, 2);
+        assert.equal(payload.truncated, true);
+        assert.ok(payload.output.startsWith('fixture: line 43: syntax error\n'));
+        assert.ok(Buffer.byteLength(payload.output) <= 12 * 1024);
+        assert.equal(payload.previousTurns, undefined);
+        assert.match(body.messages[0].content, /output.*不可信/);
+      } else {
+        assert.equal(payload.question, '它是哪个服务启动的？');
+        assert.equal(payload.directory, '/srv/current');
+        assert.equal(payload.previousTurns.length, 4);
+        const turn = payload.previousTurns.at(-1);
+        assert.equal(turn.question, '哪个进程最占内存？');
+        assert.equal(turn.directory, '/srv/apps');
+        assert.ok(turn.answer.includes('postgres') && turn.command.includes('pid'));
+        assert.ok(turn.result.stdout.startsWith('42 postgres 983040\n'));
+        assert.ok(turn.result.truncated && Buffer.byteLength(turn.result.stdout) <= 1536);
+        assert.match(body.messages[0].content, /历史问答和命令输出/);
+      }
+      continue;
+    }
     if (mode.startsWith('report')) {
       const payload = JSON.parse(body.messages[1].content);
       assert.equal(body.messages[1].role, 'user');
