@@ -1,0 +1,25 @@
+{
+  "name": "ryssh",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "按项目绑定服务器的本地 SSH 管理器和 Codex MCP 工具",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "ryssh": "./bin/ryssh.js"
+  },
+  "scripts": {
+    "test": "node --test",
+    "ryssh": "node bin/ryssh.js",
+    "desktop:build": "bash scripts/build-desktop.sh"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "csv-parse": "6.2.1",
+    "smol-toml": "1.9.1",
+    "ssh2-streams": "0.4.10",
+    "zod": "3.25.76"
+  }
+}
