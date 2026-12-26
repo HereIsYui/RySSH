@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import streams from 'ssh2-streams';
 import { passwordEnvironment } from './ssh-passwords.js';
+import { sessionKeepalive } from './ssh-keepalive.js';
 import { sshArguments, sshDiagnostic } from './ssh.js';
 import { checkedHost } from './store.js';
 
@@ -34,7 +35,10 @@ export async function openSftp(host, openingSignal) {
   }
   const env = { ...process.env, LC_ALL: 'C' };
   if (host.auth === 'keychain') Object.assign(env, passwordEnvironment(host));
-  const child = childProcess.spawn('/usr/bin/ssh', sshArguments(host, 'sftp', true), {
+  const args = sshArguments(host, 'sftp', true);
+  const { options } = await sessionKeepalive(host, args, env, openingSignal);
+  openingSignal?.throwIfAborted();
+  const child = childProcess.spawn('/usr/bin/ssh', [...options, ...args], {
     env, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const client = new streams.SFTPStream();

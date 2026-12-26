@@ -45,11 +45,33 @@ final class SSHConnectionProgress: ObservableObject {
     @Published private(set) var phase: Phase = .connecting
     @Published private(set) var waitingFor: String?
     @Published private(set) var failure: String?
+    @Published private var exit: (message: String, clean: Bool)?
     @Published private(set) var entries = [Entry(text: Phase.connecting.status)]
+
+    // SwiftTerm can report process exit before the PTY delivers the last
+    // diagnostics. Prefer a specific failure, even when it arrives later.
+    var ended: String? { exit.map { failure ?? $0.message } }
+    var shortStatus: String {
+        if failure != nil { return "已断开" }
+        if let exit { return exit.clean ? "已结束" : "已断开" }
+        return phase == .ready ? "已连接" : phase.label
+    }
 
     var status: String { failure ?? waitingFor ?? phase.status }
 
+    var connectionColor: Color {
+        if ended != nil || failure != nil { return TerminalTheme.offline }
+        return phase == .ready ? TerminalTheme.live : TerminalTheme.waiting
+    }
+
+    var connectionLabel: String {
+        if let ended { return ended }
+        if let failure { return failure }
+        return phase == .ready ? shortStatus : status
+    }
+
     func reset() {
+        exit = nil
         phase = .connecting
         waitingFor = nil
         failure = nil
@@ -62,12 +84,14 @@ final class SSHConnectionProgress: ObservableObject {
         case "verifying": advance(to: .verifying)
         case "authenticating": advance(to: .authenticating)
         case "starting": advance(to: .starting)
-        case "host_key_verified": append("已核对服务器指纹。")
-        case "legacy_key_exchange": append("本次 SSH 连接使用传统的密钥交换算法。")
+        case "host_key_verified" where ended == nil: append("已核对服务器指纹。")
+        case "legacy_key_exchange" where ended == nil: append("本次 SSH 连接使用传统的密钥交换算法。")
         case "ready": advance(to: .ready)
+        case "target_changed": fail("服务器连接资料已更改，请从服务器列表重新打开。")
         case "dns_error": fail("无法解析服务器地址。")
         case "connection_refused": fail("服务器拒绝连接。请检查 SSH 端口。")
         case "timeout": fail("连接超时。请检查网络和 SSH 端口。")
+        case "server_unresponsive": fail("服务器持续未回应 SSH 保活消息。请检查网络后重新连接。")
         case "unreachable": fail("网络无法到达服务器。")
         case "host_key_changed": fail("服务器指纹与本机记录不同。请先核对服务器的新指纹。")
         case "host_key_rejected": fail("服务器指纹未获信任。")
@@ -80,7 +104,7 @@ final class SSHConnectionProgress: ObservableObject {
     }
 
     func prompt(_ state: String) {
-        guard phase != .ready, failure == nil else { return }
+        guard ended == nil, phase != .ready, failure == nil else { return }
         switch state {
         case "trustRequired":
             advance(to: .verifying)
@@ -97,7 +121,10 @@ final class SSHConnectionProgress: ObservableObject {
         }
     }
 
-    func end(_ message: String) {
+    func end(_ message: String, clean: Bool = false) {
+        guard ended == nil else { return }
+        // Retain .ready on exit so the scrollback stays in place.
+        exit = (message, clean)
         waitingFor = nil
         if failure == nil { append(message) }
     }
@@ -108,7 +135,13 @@ final class SSHConnectionProgress: ObservableObject {
     }
 
     private func advance(to next: Phase) {
-        guard next.rawValue > phase.rawValue else { return }
+        guard failure == nil, next.rawValue > phase.rawValue else { return }
+        if ended != nil {
+            // A short session can exit before even its ready marker is read.
+            // Reveal its transcript without making the session interactive.
+            if next == .ready { phase = next }
+            return
+        }
         phase = next
         waitingFor = nil
         append(phase.status)
@@ -132,82 +165,66 @@ struct SSHConnectionPanel: View {
     @ObservedObject var progress: SSHConnectionProgress
     let title: String
     let endpoint: String
-    let ended: String?
     let onClose: (() -> Void)?
     let onRetry: () -> Void
     let onVerify: () -> Void
     @State private var logs = false
 
+    private var ended: Bool { progress.ended != nil }
+    private var interrupted: Bool { ended || progress.failure != nil }
+
     var body: some View {
         GeometryReader { geometry in
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 12) {
-                        Image(systemName: "terminal")
-                            .font(.system(size: 21, weight: .medium)).foregroundStyle(.white)
-                            .frame(width: 48, height: 48)
-                            .background(DeskPalette.accentFill, in: RoundedRectangle(cornerRadius: 12))
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(title).font(.system(size: 21, weight: .semibold))
-                                .foregroundStyle(DeskPalette.ink).accessibilityAddTraits(.isHeader)
-                            Text(endpoint).font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(DeskPalette.muted).lineLimit(1).truncationMode(.middle).help(endpoint)
-                        }
-                        Spacer(minLength: 12)
-                        Button {
-                            logs.toggle()
-                        } label: {
-                            Label(logs ? "收起日志" : "查看日志", systemImage: "list.bullet.rectangle")
-                        }
-                        .buttonStyle(DeskButtonStyle())
-                    }
-                    stages.padding(.vertical, 22)
-                    Divider()
-                    HStack(spacing: 9) {
-                        if ended == nil && progress.failure == nil {
-                            if progress.waitingFor == nil {
-                                ProgressView().controlSize(.small).accessibilityHidden(true)
-                            } else {
-                                Image(systemName: "info.circle.fill").foregroundStyle(DeskPalette.accent)
-                            }
+                VStack(spacing: 0) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 24, weight: .medium))
+                        .foregroundStyle(TerminalTheme.accent)
+                        .frame(width: 54, height: 54)
+                        .background(TerminalTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 15))
+                        .accessibilityHidden(true)
+                    Text(title).font(.system(size: 22, weight: .semibold))
+                        .lineLimit(2).truncationMode(.middle).help(title)
+                        .padding(.top, 15).accessibilityAddTraits(.isHeader)
+                    Text(endpoint).font(.system(size: 13, design: .monospaced))
+                        .foregroundStyle(TerminalTheme.muted).lineLimit(1).truncationMode(.middle)
+                        .help(endpoint).padding(.top, 6)
+                    stages.padding(.vertical, 32)
+                    HStack(spacing: 8) {
+                        if interrupted {
+                            Image(systemName: "exclamationmark.circle").foregroundStyle(TerminalTheme.offline)
+                        } else if progress.waitingFor != nil {
+                            Image(systemName: "info.circle").foregroundStyle(TerminalTheme.waiting)
                         } else {
-                            Image(systemName: "exclamationmark.circle")
-                                .foregroundStyle(DeskPalette.muted).accessibilityHidden(true)
+                            ProgressView().controlSize(.small).accessibilityHidden(true)
                         }
-                        Text(ended ?? progress.status)
-                            .font(.system(size: 13, weight: .medium)).foregroundStyle(DeskPalette.ink)
+                        Text(progress.connectionLabel)
+                            .font(.system(size: 13, weight: .medium))
                             .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     }
-                    .padding(.top, 17)
-                    if logs { SSHConnectionLog(entries: progress.entries).padding(.top, 16) }
-                    HStack(spacing: 8) {
+                    HStack(spacing: 10) {
                         if let onClose {
-                            Button(ended == nil ? "取消连接" : "关闭标签", action: onClose)
-                                .buttonStyle(DeskButtonStyle())
+                            Button(ended ? "关闭标签" : "取消连接", action: onClose)
                         }
-                        Spacer(minLength: 0)
-                        if ended != nil {
-                            Menu("连接选项") {
-                                Button("核对指纹并连接", action: onVerify)
-                            }
-                            .fixedSize()
+                        Button { logs.toggle() } label: {
+                            Label(logs ? "收起日志" : "查看日志", systemImage: "list.bullet.rectangle")
+                        }
+                        if ended {
+                            Button("核对指纹", action: onVerify).help("核对服务器指纹并连接")
                             Button("重新连接", action: onRetry)
                                 .buttonStyle(DeskButtonStyle(primary: true))
                         }
                     }
-                    .padding(.top, 20)
+                    .buttonStyle(DeskButtonStyle()).padding(.top, 26)
+                    if logs { SSHConnectionLog(entries: progress.entries).padding(.top, 18) }
                 }
-                .padding(26)
-                .deskCard()
-                .frame(maxWidth: 580)
-                .padding(.horizontal, 26)
-                .padding(.top, max(28, min(116, (geometry.size.height - 330) / 4)))
-                .padding(.bottom, 26)
-                .frame(maxWidth: .infinity)
+                .foregroundStyle(TerminalTheme.ink)
+                .frame(maxWidth: 510)
+                .padding(.vertical, 26)
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
         }
-        .background(DeskPalette.canvas)
+        .background(TerminalTheme.canvas)
     }
 
     private var stages: some View {
@@ -215,20 +232,25 @@ struct SSHConnectionPanel: View {
             ForEach(SSHConnectionProgress.Phase.allCases.dropLast()) { stage in
                 let completed = stage.rawValue < progress.phase.rawValue
                 let current = stage == progress.phase
-                let highlighted = current || completed
-                VStack(alignment: .leading, spacing: 8) {
-                    Rectangle()
-                        .fill(highlighted ? DeskPalette.accent : DeskPalette.line)
-                        .frame(height: 2)
-                        .padding(.trailing, 6)
-                        .accessibilityHidden(true)
-                    Label(stage.label, systemImage: completed ? "checkmark" : stage.icon)
-                        .font(.system(size: 12, weight: current ? .semibold : .medium))
-                        .foregroundStyle(current ? DeskPalette.accent : (completed ? DeskPalette.ink : DeskPalette.muted))
-                        .lineLimit(1)
-                        .accessibilityValue(completed ? "完成" : current ? (ended == nil ? "当前步骤" : "已中断") : "待进行")
+                let tint = completed ? TerminalTheme.live : current
+                    ? (interrupted ? TerminalTheme.offline : TerminalTheme.accent) : TerminalTheme.muted
+                VStack(spacing: 10) {
+                    HStack(spacing: 6) {
+                        Rectangle().fill(completed || current ? TerminalTheme.live.opacity(0.6) : TerminalTheme.line)
+                            .frame(height: 2).opacity(stage == .connecting ? 0 : 1)
+                        Image(systemName: completed ? "checkmark" : current && interrupted ? "xmark" : stage.icon)
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(width: 34, height: 34)
+                            .background(tint.opacity(current || completed ? 0.15 : 0.06), in: Circle())
+                            .overlay { Circle().strokeBorder(tint.opacity(current ? 0.9 : 0.25)) }
+                        Rectangle().fill(completed ? TerminalTheme.live.opacity(0.6) : TerminalTheme.line)
+                            .frame(height: 2).opacity(stage == .starting ? 0 : 1)
+                    }
+                    .accessibilityHidden(true)
+                    Text(stage.label).font(.system(size: 12, weight: current ? .semibold : .medium))
+                        .accessibilityValue(completed ? "完成" : current ? (interrupted ? "已中断" : "当前步骤") : "待进行")
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .foregroundStyle(tint)
             }
         }
         .accessibilityElement(children: .contain)

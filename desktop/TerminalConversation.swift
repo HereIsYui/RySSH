@@ -96,7 +96,9 @@ final class TerminalConversation {
                                             command: command, directory: cwd, result: result, apiKey: key)
     }
 
-    private func line(_ text: String) { terminal?.writeLocalLine(text) }
+    private func line(_ text: String, _ tone: SessionTerminalView.LineTone? = nil) {
+        terminal?.writeLocalLine(text, tone: tone)
+    }
 
     private func display(_ phase: TerminalAIRequest.Phase) {
         switch phase {
@@ -106,35 +108,35 @@ final class TerminalConversation {
                 line("正在解读上一条命令 · " + evidence.command + " · 退出码 " + String(evidence.exitCode))
             } else { line("AI 正在分析问题…") }
         case .cancelled: line("已取消。"); finish()
-        case .failed(let error): line(error); finish()
+        case .failed(let error): line(error, .error); finish()
         case .answer(let reply):
             if let evidence = explanationEvidence {
                 let result = RemoteCommandResult(stdout: evidence.output, stderr: "", exitCode: evidence.exitCode,
                                                  truncated: evidence.truncated)
                 remember(reply.explanation, command: evidence.command, cwd: evidence.directory, result: result)
             } else { remember(reply.explanation, cwd: directory) }
-            line("AI · " + reply.explanation)
+            line("AI · " + reply.explanation, .answer)
             finish()
         case .inspection(.review(let kind, _)):
             line("查询「" + host.name + "」 · " + endpoint)
             line(kind.details)
-            line("按 Y 查询，按 N 取消")
+            line("按 Y 查询，按 N 取消", .action)
         case .inspection(.running): line("正在查询…")
         case .inspection(.report(_, let result)):
             remember(result, cwd: directory)
-            line("结果 · " + result)
+            line("结果 · " + result, .answer)
             finish()
         case .inspection(.failure(_, let error)):
             remember(error, cwd: directory)
-            line(error)
+            line(error, .error)
             finish()
         case .execution(.review(let plan)):
             line("在「" + host.name + "」执行 · " + endpoint + " · 独立 SSH 连接")
             line("工作目录 · " + (directory ?? "登录初始目录"))
-            line((plan.wasEdited ? "修改后的命令  " : "建议命令  ") + plan.command)
+            line((plan.wasEdited ? "修改后的命令  " : "建议命令  ") + plan.command, .command)
             if !plan.explanation.isEmpty { line(plan.explanation) }
             line("问题、命令和输出将交给 " + plan.model.model + " 解读（" + plan.model.baseURL.absoluteString + "）。")
-            line((plan.wasEdited ? "按 Y 确认执行" : "按 Y 执行") + "，按 E 编辑，按 N 取消，按 C 复制命令" + (canFill ? "，按 F 填入提示符" : ""))
+            line((plan.wasEdited ? "按 Y 确认执行" : "按 Y 执行") + "，按 E 编辑，按 N 取消，按 C 复制命令" + (canFill ? "，按 F 填入提示符" : ""), .action)
         case .execution(.editing(let plan)):
             line("编辑命令，按回车重新预览，按 Esc 取消。")
             terminal?.editCommand(plan.command, id: plan.id)
@@ -146,7 +148,7 @@ final class TerminalConversation {
         case .execution(.failed(let plan, let error)):
             terminal?.lastReviewed?.outcome = .unavailable(error)
             remember(error, command: plan.command, cwd: directory)
-            line(error)
+            line(error, .error)
             finish()
         case .execution(.captured(let capture, let interpretation)):
             if printedResult != capture.plan.id {
@@ -160,7 +162,7 @@ final class TerminalConversation {
                         output: [safe.stdout, safe.stderr].filter { !$0.isEmpty }.joined(separator: "\n"), truncated: safe.truncated))
                 }
                 if !result.stdout.isEmpty { line(result.stdout) }
-                if !result.stderr.isEmpty { line("标准错误"); line(result.stderr) }
+                if !result.stderr.isEmpty { line("标准错误", .error); line(result.stderr) }
                 line("退出码 " + String(result.exitCode) + (result.truncated ? " · 输出已截断" : ""))
             }
             switch interpretation {
@@ -169,7 +171,7 @@ final class TerminalConversation {
                 remember(text, command: capture.plan.command, cwd: directory, result: capture.result)
                 line("AI · " + text)
                 finish()
-            case .failed(let error): line(error); line("按 R 仅重试解读，按 Esc 返回终端")
+            case .failed(let error): line(error, .error); line("按 R 仅重试解读，按 Esc 返回终端")
             }
         }
     }

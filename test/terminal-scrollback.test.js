@@ -41,9 +41,11 @@ test('Bash and zsh keep Chinese input, command review and results at the termina
     rmSync(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
   });
   const pinned = '/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk';
-  const sdk = existsSync(pinned) ? pinned : (await run('xcrun', ['--show-sdk-path'])).stdout.trim();
+  // Match scripts/build-desktop.sh: the fallback only applies to Command Line Tools.
+  const selected = (await run('xcrun', ['--sdk', 'macosx', '--show-sdk-path'])).stdout.trim();
+  const sdk = selected.startsWith('/Library/Developer/CommandLineTools/') && existsSync(pinned) ? pinned : selected;
   const arch = (await run('uname', ['-m'])).stdout.trim();
-  const sources = ['TerminalPane', 'TerminalDraft', 'SSHConnectionProgress', 'TerminalConversation', 'TerminalAIRequest', 'AIKeyVault', 'AIModelSettings', 'AICommandClient',
+  const sources = ['TerminalPane', 'SessionTerminalView', 'TerminalDraft', 'SSHConnectionProgress', 'TerminalConversation', 'TerminalAIRequest', 'AIKeyVault', 'AIModelSettings', 'AICommandClient',
     'RemoteCommandResult', 'TerminalCommandEvidence', 'TerminalConversationMemory', 'ReviewedCommandRunner',
     'DeskStyle', 'Workspace', 'NativePanels', 'BatchPasswordStore', 'ServerInspection'];
   const binary = join(dir, 'fixture');

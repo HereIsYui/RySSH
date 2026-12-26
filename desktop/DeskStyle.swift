@@ -81,3 +81,32 @@ struct RackGlyph: View {
         .accessibilityHidden(true)
     }
 }
+
+// Keep SwiftTerm and the SwiftUI surfaces around it in the same color space.
+enum TerminalTheme {
+    static let background = NSColor(srgbRed: 0.063, green: 0.075, blue: 0.106, alpha: 1)
+    static let canvas = Color(nsColor: background)
+    static let bar = Color(red: 0.101, green: 0.117, blue: 0.161)
+    static let surface = Color(red: 0.178, green: 0.203, blue: 0.267)
+    static let line = Color.white.opacity(0.10)
+    static let ink = Color(red: 0.93, green: 0.94, blue: 0.98)
+    static let muted = Color(red: 0.66, green: 0.70, blue: 0.79)
+    static let accent = Color(red: 0.71, green: 0.69, blue: 1)
+    static let live = Color(red: 0.36, green: 0.86, blue: 0.70)
+    static let waiting = Color(red: 0.98, green: 0.76, blue: 0.42)
+    static let offline = Color(red: 1, green: 0.55, blue: 0.57)
+}
+
+struct TerminalButtonStyle: ButtonStyle {
+    var filled = false
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, 7).frame(minHeight: 24)
+            .background(Color.white.opacity(configuration.isPressed ? 0.16 : hovering ? 0.10 : filled ? 0.06 : 0),
+                        in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
+    }
+}

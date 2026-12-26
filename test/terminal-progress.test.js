@@ -15,14 +15,22 @@ const run = promisify(execFile);
 const token = 'abcd'.repeat(8);
 const eventPattern = new RegExp('\\x1b\\]782;ryssh-' + token + ':([a-z_]+)\\x07', 'g');
 
-async function connect(port, options, command = []) {
+async function connect(port, options, command = [], { cancelOnReady = false } = {}) {
   const args = ['-F', '/dev/null', '-T', '-o', 'ConnectTimeout=2', '-p', String(port),
     ...options, '--', '127.0.0.1', ...command];
-  const { stdout } = await run(process.execPath, ['--input-type=module', '-e', `
+  const session = run(process.execPath, ['--input-type=module', '-e', `
     import {emitConnectionEvent, runDesktopConnection} from './src/terminal-progress.js';
     emitConnectionEvent('${token}', 'connecting');
     await runDesktopConnection(JSON.parse(process.argv[1]), { ...process.env, LC_ALL: 'C' }, '${token}');
   `, JSON.stringify(args)], { cwd: root, timeout: 7000 });
+  if (cancelOnReady) {
+    let received = '';
+    session.child.stdout.on('data', chunk => {
+      received += chunk;
+      if (received.endsWith(`\x1b]782;ryssh-${token}:ready\x07`)) session.child.kill('SIGTERM');
+    });
+  }
+  const { stdout } = await session;
   return {
     events: [...stdout.matchAll(eventPattern)].map(match => match[1]).filter(event => event !== 'legacy_key_exchange'),
     output: stdout.replace(eventPattern, ''),
@@ -49,6 +57,7 @@ test('connection milestones come from OpenSSH diagnostic events, even for a sile
     stream.on('CHANNEL_REQUEST:0', request => {
       if (request.request !== 'shell' && request.request !== 'exec') return;
       if (request.wantReply) stream.channelSuccess(0);
+      if (request.command === 'silent-fixture') return;
       if (request.request === 'exec') stream.channelData(0, 'debug1: private-remote-message\r\n');
       stream.exitStatus(0, 0);
       stream.channelEOF(0);
@@ -74,6 +83,11 @@ test('connection milestones come from OpenSSH diagnostic events, even for a sile
   const exec = await connect(port, verified, ['fixture-command']);
   assert.deepEqual(exec.events, expected);
   assert.equal(exec.output, 'debug1: private-remote-message\r\n');
+  const silent = await connect(port, [...verified, '-o', 'ServerAliveInterval=1', '-o', 'ServerAliveCountMax=1'], ['silent-fixture']);
+  assert.deepEqual(silent.events, [...expected, 'server_unresponsive']);
+  // Only a live ready event can trigger cancellation of this silent session.
+  const cancelled = await connect(port, verified, ['silent-fixture'], { cancelOnReady: true });
+  assert.deepEqual(cancelled.events, expected);
   const rejected = await connect(port, [...verified.slice(0, 3), 'UserKnownHostsFile=/dev/null', ...verified.slice(4)]);
   assert.deepEqual(rejected.events, ['connecting', 'verifying', 'host_key_rejected']);
   assert.equal(rejected.output, '');

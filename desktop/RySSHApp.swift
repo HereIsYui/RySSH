@@ -38,21 +38,6 @@ struct RySSHApp: App {
     }
 }
 
-private enum Page: Hashable {
-    case library, group(String), files, session(UUID)
-}
-
-private enum SessionKind { case ssh, sftp }
-private struct Session: Identifiable {
-    let id = UUID()
-    let host: Host
-    let kind: SessionKind
-    let verify: Bool
-    var origin: Page
-    var icon: String { kind == .ssh ? "terminal" : "folder" }
-    var title: String { (kind == .ssh ? "SSH" : "SFTP") + " · " + host.name }
-}
-
 private enum Editor: Identifiable {
     case host(Host?), group(ServerGroup?), termius, mcpConnection
     var id: String {
@@ -74,11 +59,11 @@ private enum Remove: Identifiable {
         case .session(let session): return session.id.uuidString
         }
     }
-    var title: String {
+    @MainActor var title: String {
         switch self {
         case .host(let name): return "移除服务器「" + name + "」？"
         case .group(let name): return "移除分组「" + name + "」？"
-        case .session(let session): return "断开「" + session.host.name + "」的 SSH 会话？"
+        case .session(let session): return "断开「" + session.name + "」的 SSH 会话？"
         }
     }
     var detail: String {
@@ -116,23 +101,33 @@ private struct ConsoleView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !sessions.isEmpty { sessionTabs }
-            HStack(spacing: 0) {
-                if !showingSession { sidebar }
-                ZStack {
-                    DeskPalette.canvas
-                    pageBody
-                    ForEach(sessions) { session in
-                        let visible = page == .session(session.id)
-                        sessionBody(session)
-                            .opacity(visible ? 1 : 0)
-                            .allowsHitTesting(visible)
-                            .accessibilityHidden(!visible)
-                            .zIndex(visible ? 1 : -1)
+            if !sessions.isEmpty {
+                SessionTabs(sessions: sessions, page: $page, workspacePage: workspacePage,
+                            transferring: transferring, onClose: requestClose,
+                            onNew: { page = .library })
+            }
+            // A hidden PTY must keep the same number of columns when the
+            // workspace sidebar appears. Only the library owns the sidebar.
+            ZStack {
+                if !showingSession {
+                    HStack(spacing: 0) {
+                        sidebar
+                        pageBody.frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
+                    .background(DeskPalette.canvas)
+                }
+                ForEach(sessions) { session in
+                    let visible = page == .session(session.id)
+                    sessionBody(session)
+                        .opacity(visible ? 1 : 0)
+                        .allowsHitTesting(visible)
+                        .accessibilityHidden(!visible)
+                        .zIndex(visible ? 1 : -1)
                 }
             }
         }
+        .background(sessions.isEmpty ? DeskPalette.canvas : TerminalTheme.bar, ignoresSafeAreaEdges: .top)
+        .ignoresSafeArea(.container, edges: sessions.isEmpty ? [] : .top)
         .task {
             await workspace.reload()
             didLoad = true
@@ -198,8 +193,9 @@ private struct ConsoleView: View {
 
     @ViewBuilder private func sessionBody(_ session: Session) -> some View {
         if session.kind == .ssh {
-            TerminalPane(host: session.host, verify: session.verify, isActive: page == .session(session.id),
-                         onClose: { close(session) })
+            TerminalPane(host: session.host, progress: session.progress, verify: session.verify,
+                         isActive: page == .session(session.id), onClose: { close(session) },
+                         onFiles: { start($0, .sftp) })
         } else {
             SFTPPane(host: session.host) { busy in
                 if busy { transferring.insert(session.id) } else { transferring.remove(session.id) }
@@ -207,71 +203,11 @@ private struct ConsoleView: View {
         }
     }
 
-    private var sessionTabs: some View {
-        HStack(spacing: 0) {
-            Button {
-                page = workspacePage
-            } label: {
-                Label("工作区", systemImage: "sidebar.left")
-                    .font(.system(size: 12, weight: .semibold))
-                    .padding(.horizontal, 10).frame(height: 29)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(showingSession ? DeskPalette.muted : DeskPalette.accent)
-            .background(showingSession ? DeskPalette.inset : DeskPalette.selection, in: RoundedRectangle(cornerRadius: 7))
-            .accessibilityAddTraits(showingSession ? [] : .isSelected)
-            .help("返回工作区")
-            .padding(.leading, 12)
-            Rectangle().fill(DeskPalette.line).frame(width: 1, height: 18).padding(.horizontal, 9)
-            ScrollViewReader { scroll in
-                ScrollView(.horizontal) {
-                    HStack(spacing: 5) {
-                        ForEach(sessions) { session in
-                            sessionTab(session).id(session.id)
-                        }
-                    }
-                    .padding(.trailing, 12)
-                }
-                .scrollIndicators(.hidden)
-                .onChange(of: page, initial: true) { _, next in
-                    if case .session(let id) = next { scroll.scrollTo(id) }
-                }
-            }
-        }
-        .frame(height: 43)
-        .background(DeskPalette.panel)
-        .overlay(alignment: .bottom) { Rectangle().fill(DeskPalette.line).frame(height: 1) }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("会话标签")
-    }
-
-    private func sessionTab(_ session: Session) -> some View {
-        let active = page == .session(session.id)
-        return HStack(spacing: 0) {
-            Button { page = .session(session.id) } label: {
-                Label(session.host.name, systemImage: session.icon)
-                    .font(.system(size: 12, weight: active ? .semibold : .medium))
-                    .lineLimit(1).frame(maxWidth: 165)
-                    .padding(.leading, 10).padding(.trailing, 6).frame(height: 29)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(session.title)
-            .accessibilityAddTraits(active ? .isSelected : [])
-            .help(session.title + "\n" + destination(session.host))
-            Button {
-                if session.kind == .ssh { remove = .session(session) } else { close(session) }
-            } label: {
-                Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
-                    .frame(width: 25, height: 29).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain).disabled(transferring.contains(session.id))
-            .help(transferring.contains(session.id) ? "可在文件页取消传输后关闭" : "关闭会话")
-            .accessibilityLabel("关闭" + session.title)
-        }
-        .foregroundStyle(active ? DeskPalette.accent : DeskPalette.muted)
-        .background(active ? DeskPalette.selection : DeskPalette.inset, in: RoundedRectangle(cornerRadius: 7))
+    private func requestClose(_ session: Session) {
+        guard !transferring.contains(session.id) else { return }
+        if session.kind == .ssh, session.progress.ended == nil {
+            remove = .session(session)
+        } else { close(session) }
     }
 
     private func groupRenamed(_ previous: String, _ name: String) {
@@ -459,9 +395,9 @@ private struct ConsoleView: View {
                 ScrollViewReader { reader in
                     ScrollView {
                         if gridLayout {
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 216), spacing: 12)], spacing: 12) {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 245), spacing: 12)], spacing: 12) {
                                 ForEach(hosts) { host in
-                                    hostCard(host, filesOnly: filesOnly)
+                                    hostRow(host, filesOnly: filesOnly).deskCard()
                                         .overlay { hostHighlight(host, origin: origin) }
                                         .id(host.id)
                                 }
@@ -472,7 +408,7 @@ private struct ConsoleView: View {
                                     hostRow(host, filesOnly: filesOnly)
                                         .overlay { hostHighlight(host, origin: origin) }
                                         .id(host.id)
-                                    if host.id != hosts.last?.id { Divider().padding(.leading, 57) }
+                                    if host.id != hosts.last?.id { Divider().padding(.leading, 62) }
                                 }
                             }.deskCard()
                         }
@@ -491,38 +427,40 @@ private struct ConsoleView: View {
 
     @ViewBuilder private func hostHighlight(_ host: Host, origin: Page) -> some View {
         if lastHosts[origin] == host.id {
-            RoundedRectangle(cornerRadius: gridLayout ? 10 : 6)
+            RoundedRectangle(cornerRadius: gridLayout ? 12 : 6)
                 .strokeBorder(DeskPalette.accent.opacity(0.65), lineWidth: 1.5)
                 .allowsHitTesting(false).accessibilityHidden(true)
         }
     }
 
-    private var hostGlyph: some View {
-        RackGlyph().frame(width: 21, height: 21)
-            .frame(width: 32, height: 32)
-            .background(DeskPalette.selection.opacity(0.77), in: RoundedRectangle(cornerRadius: 8))
+    private func hostGlyph(_ host: Host, filesOnly: Bool) -> some View {
+        ZStack {
+            if filesOnly {
+                Image(systemName: "folder").font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(DeskPalette.accent)
+            } else {
+                RackGlyph().frame(width: 22, height: 22)
+            }
+        }
+        .frame(width: 37, height: 37)
+        .background(DeskPalette.selection.opacity(0.72), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(alignment: .bottomTrailing) {
+            if !filesOnly {
+                HStack(spacing: -2) {
+                    ForEach(sessions.filter { $0.kind == .ssh && $0.host == host }.suffix(3)) { session in
+                        SessionIndicator(progress: session.progress)
+                    }
+                }
+                .offset(x: 2, y: 2)
+            }
+        }
     }
 
     private func hostDescription(_ host: Host) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(host.name).font(.system(size: 15, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+            Text(host.name).font(.system(size: 14, weight: .semibold)).lineLimit(1).truncationMode(.middle)
             Text(destination(host)).font(.system(size: 11, design: .monospaced)).lineLimit(1)
                 .truncationMode(.middle).foregroundStyle(DeskPalette.muted)
-        }
-    }
-
-    private func hostCard(_ host: Host, filesOnly: Bool) -> some View {
-        hostConnectionTarget(host, filesOnly: filesOnly) {
-            VStack(alignment: .leading, spacing: 9) {
-                hostGlyph
-                hostDescription(host)
-            }
-            .padding(.horizontal, 14)
-            .frame(maxWidth: .infinity, minHeight: 99, alignment: .leading)
-        }
-        .deskCard()
-        .overlay(alignment: .topTrailing) {
-            hostMenu(host, filesOnly: filesOnly).padding(.top, 10).padding(.trailing, 11)
         }
     }
 
@@ -530,15 +468,16 @@ private struct ConsoleView: View {
         HStack(spacing: 0) {
             hostConnectionTarget(host, filesOnly: filesOnly) {
                 HStack(spacing: 12) {
-                    hostGlyph
+                    hostGlyph(host, filesOnly: filesOnly)
                     hostDescription(host)
                     Spacer(minLength: 8)
                 }
                 .padding(.leading, 13)
-                .frame(minHeight: 59)
+                .frame(minHeight: gridLayout ? 76 : 60)
             }
-            hostMenu(host, filesOnly: filesOnly).padding(.trailing, 13)
+            hostMenu(host, filesOnly: filesOnly).padding(.trailing, 11)
         }
+        .modifier(HostHover())
     }
 
     private func hostConnectionTarget<Content: View>(_ host: Host, filesOnly: Bool,
@@ -595,7 +534,7 @@ private struct ConsoleView: View {
             Button("移除服务器", role: .destructive) { remove = .host(host.name) }
         } label: { Image(systemName: "ellipsis").frame(width: 23, height: 24) }
         .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize()
-        .foregroundStyle(DeskPalette.muted).accessibilityLabel(host.name + "的更多操作")
+        .tint(DeskPalette.muted).accessibilityLabel(host.name + "的更多操作")
     }
 
     private func destination(_ host: Host) -> String {
@@ -625,23 +564,30 @@ private struct ConsoleView: View {
     }
 
     private func start(_ host: Host, _ kind: SessionKind, verify: Bool = false) {
-        lastHosts[page] = host.name
+        let origin = showingSession ? workspacePage : page
+        lastHosts[origin] = host.name
         if kind == .sftp, let index = sessions.firstIndex(where: { $0.host == host && $0.kind == .sftp }) {
-            sessions[index].origin = page
+            sessions[index].origin = origin
             page = .session(sessions[index].id)
             return
         }
-        let session = Session(host: host, kind: kind, verify: verify, origin: page)
+        let siblings = sessions.filter { $0.kind == kind && $0.host.name == host.name }
+        let number = (siblings.map(\.number).max() ?? 0) + 1
+        let session = Session(host: host, kind: kind, verify: verify, number: number, origin: origin)
         sessions.append(session)
         page = .session(session.id)
     }
+
     private func close(_ session: Session) {
-        sessions.removeAll { $0.id == session.id }
-        if page == .session(session.id) {
-            lastHosts[session.origin] = session.host.name
-            page = session.origin
-        }
+        guard let index = sessions.firstIndex(where: { $0.id == session.id }) else { return }
+        let closed = sessions.remove(at: index)
+        transferring.remove(closed.id)
+        guard page == .session(closed.id) else { return }
+        lastHosts[closed.origin] = closed.host.name
+        if sessions.isEmpty { page = closed.origin }
+        else { page = .session(sessions[min(index, sessions.count - 1)].id) }
     }
+
     private func importHosts() {
         let panel = NSOpenPanel()
         panel.message = "选择包含 Host 别名的 SSH 配置文件"
@@ -663,5 +609,24 @@ private struct ConsoleView: View {
     }
     private func attempt(_ operation: () throws -> Void) {
         do { try operation() } catch { workspace.errorMessage = error.localizedDescription }
+    }
+}
+
+private struct HostHover: ViewModifier {
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        content.background(DeskPalette.accent.opacity(hovering ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 11))
+            .onHover { hovering = $0 }
+    }
+}
+
+private struct SessionIndicator: View {
+    @ObservedObject var progress: SSHConnectionProgress
+
+    var body: some View {
+        Circle().fill(progress.connectionColor).frame(width: 12, height: 12)
+            .overlay { Circle().strokeBorder(DeskPalette.panel, lineWidth: 2) }
+            .help(progress.connectionLabel)
     }
 }

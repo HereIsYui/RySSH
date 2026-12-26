@@ -12,6 +12,33 @@ struct ScrollbackFixture {
         window.contentView = view
         window.makeFirstResponder(view)
         view.observePrompt()
+        let progress = SSHConnectionProgress()
+        view.onConnectionEvent = { progress.receive($0) }
+        func event(_ name: String) {
+            view.feed(text: "\u{1b}]782;ryssh-\(view.connectionToken):\(name)\u{7}")
+        }
+        event("ready")
+        progress.end("会话已断开")
+        event("server_unresponsive")
+        precondition(progress.ended?.contains("保活") == true && progress.phase == .ready)
+        progress.reset()
+        precondition(progress.ended == nil && progress.failure == nil && progress.phase == .connecting)
+        progress.end("进程先退出")
+        event("ready")
+        event("server_unresponsive")
+        precondition(progress.phase == .ready && progress.ended?.contains("保活") == true)
+        progress.reset()
+        event("target_changed")
+        progress.end("会话已断开")
+        event("ready")
+        precondition(progress.ended?.contains("连接资料") == true && progress.phase == .connecting)
+        view.onConnectionEvent = nil
+        view.feed(text: "\u{1b}[38;5;27m")
+        let originalColor = view.getTerminal().currentAttribute.fg
+        view.writeLocalLine("AI · 成功\u{1b}[2J", tone: .answer)
+        precondition(view.getTerminal().currentAttribute.fg == originalColor)
+        precondition(view.getTerminal().getLine(row: 0)?[0].attribute.fg == .ansi256(code: 13))
+        view.feed(text: "\u{1b}[0m\u{1b}[H\u{1b}[2J")
         let home = CommandLine.arguments[2], shell = CommandLine.arguments[3]
         func start(_ terminal: SessionTerminalView) throws {
             let startup = Process(), output = Pipe()

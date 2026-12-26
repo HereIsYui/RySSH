@@ -8,14 +8,14 @@ import { parse } from 'smol-toml';
 import { cliFile } from '../src/config.js';
 import { passwordAccount, passwordEnvironment } from '../src/ssh-passwords.js';
 
-function fixture(t) {
+function fixture(t, extraEnv = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'ryssh-cli-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const project = join(root, '我的 项目');
   const directory = join(project, '.codex');
   mkdirSync(directory, { recursive: true });
   const config = join(directory, 'config.toml');
-  const env = { ...process.env, RYSSH_HOME: join(root, '清单') };
+  const env = { ...process.env, ...extraEnv, RYSSH_HOME: join(root, '清单') };
   const run = (...args) => spawnSync(process.execPath, [cliFile, ...args], { encoding: 'utf8', env, cwd: project });
   const ok = (...args) => {
     const result = run(...args);
@@ -87,6 +87,58 @@ test('钥匙串按登录目标取密码，askpass 拒绝指纹确认或私钥口
     assert.equal(result.status, 1);
     assert.equal(result.stdout, '');
   }
+});
+
+test('SSH 标签重连前核对目标，普通命令行连接仍按名称取当前主机', t => {
+  const token = 'a'.repeat(32);
+  const { ok, run } = fixture(t, { RYSSH_CONNECTION_TOKEN: token });
+  ok('host', 'add', '演练机', '--hostname', 'app.example.test', '--user', 'ops', '--port', '2222');
+  const [target] = JSON.parse(ok('host', 'list'));
+  const connect = (...args) => run('host', 'connect', target.name, '--verify', '--chinese-queries', ...args);
+  const pinned = host => connect('--expected', JSON.stringify(host));
+  // Pipes are deliberately not TTYs. Accepted targets stop before starting OpenSSH.
+  assert.match(connect().stderr, /交互终端/);
+  assert.match(pinned({ ...target, services: ['other.service'] }).stderr, /交互终端/);
+  for (const field of ['name', 'alias', 'configFile', 'auth', 'username', 'port', 'identityFile', 'hostname']) {
+    const changed = pinned({ ...target, [field]: field === 'port' ? 22 : 'changed' });
+    assert.equal(changed.status, 1);
+    assert.match(changed.stderr, /连接资料已更改/);
+    assert.equal(changed.stdout, `\x1b]782;ryssh-${token}:target_changed\x07`);
+  }
+  assert.match(connect('--expected', '{bad').stderr, /有效的会话主机资料/);
+  assert.match(connect('--expected', '').stderr, /有效的会话主机资料/);
+
+  // The tab receives the updated auth tag when the first password is saved.
+  ok('host', 'update', target.name, '--auth', 'password');
+  const saved = { ...target, auth: 'keychain' };
+  assert.match(pinned(saved).stderr, /交互终端/);
+  ok('host', 'update', target.name, '--user', 'someone');
+  assert.match(pinned(saved).stderr, /连接资料已更改/);
+  ok('host', 'update', target.name, '--user', 'ops', '--hostname', 'another.example.test');
+  assert.match(pinned(saved).stderr, /连接资料已更改/);
+  assert.match(connect().stderr, /交互终端/);
+  ok('host', 'remove', target.name);
+  assert.match(pinned(saved).stdout, /:target_changed/);
+});
+
+test('SFTP 标签复用 SSH 的目标校验，资料变化时只通过错误通道提示', t => {
+  const { ok, run } = fixture(t, { RYSSH_CONNECTION_TOKEN: 'b'.repeat(32) });
+  ok('host', 'add', '文件机', '--hostname', 'files.example.test', '--user', 'ops', '--auth', 'password');
+  const [target] = JSON.parse(ok('host', 'list'));
+  const session = (...args) => run('sftp', 'session', target.name, ...args);
+  const pinned = () => session('--expected', JSON.stringify(target));
+  // EOF without a request closes accepted sessions before any network operation.
+  assert.equal(pinned().status, 0);
+  assert.match(session('--expected', '{bad').stderr, /有效的会话主机资料/);
+  ok('host', 'update', target.name, '--hostname', 'replacement.example.test');
+  const changed = pinned();
+  assert.equal(changed.status, 1);
+  assert.equal(changed.stdout, '');
+  assert.match(changed.stderr, /连接资料已更改，请从服务器列表重新打开/);
+  assert.doesNotMatch(changed.stderr, /example\.test/);
+  assert.equal(session().status, 0);
+  ok('host', 'remove', target.name);
+  assert.match(pinned().stderr, /清单中找不到主机/);
 });
 
 test('图形表单完整更新时清空已移除的字段，阻止重复新建覆盖分组', t => {

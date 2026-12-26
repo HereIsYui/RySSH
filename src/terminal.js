@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { passwordEnvironment } from './ssh-passwords.js';
+import { sessionKeepalive } from './ssh-keepalive.js';
 import { emitConnectionEvent, runDesktopConnection } from './terminal-progress.js';
 import { plainShellEvent, querySessionCommand, supportsQuerySession } from './terminal-session.js';
 
@@ -31,18 +32,14 @@ export async function connectTerminal(host, verify, chineseQueries = false) {
   if (reportProgress) emitConnectionEvent(connectionToken, 'connecting');
 
   const destination = host.alias || host.hostname;
-  let enableQueries = chineseQueries && (desktop || !verify);
-  let forks = false;
-  if ((enableQueries || reportProgress) && host.alias) {
-    const config = spawnSync('/usr/bin/ssh', ['-G', ...args, '--', destination], {
-      env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000, maxBuffer: 1024 * 1024,
-    });
-    enableQueries &&= config.status === 0 && supportsQuerySession(config.stdout);
-    // A backgrounded alias outlives its launcher and its diagnostic reader.
-    forks = config.status === 0 && /^forkafterauthentication yes$/m.test(config.stdout);
-  }
-  if (enableQueries) args.push('-t');
   args.push('--', destination);
+  const { options, config } = await sessionKeepalive(host, args, env);
+  let enableQueries = chineseQueries && (desktop || !verify);
+  if (host.alias) enableQueries &&= supportsQuerySession(config);
+  // A backgrounded alias outlives its launcher and its diagnostic reader.
+  const forks = /^forkafterauthentication yes$/m.test(config);
+  args.unshift(...options);
+  if (enableQueries) args.unshift('-t');
   if (enableQueries) args.push(querySessionCommand(process.env.RYSSH_PROMPT_TOKEN));
   else if (desktop) process.stdout.write(`\x1b]${plainShellEvent(env.RYSSH_PROMPT_TOKEN)}\x07`);
   let result;
@@ -56,7 +53,7 @@ export async function connectTerminal(host, verify, chineseQueries = false) {
     result = spawnSync('/usr/bin/ssh', args, { stdio: 'inherit', env });
   }
   if (result.error || result.status !== 0) {
-    const hint = enableQueries ? '若该账户只允许默认会话，可通过原生 SSH 重新打开。' : '';
+    const hint = enableQueries && !result.sessionStarted ? '若该账户只允许默认会话，可通过原生 SSH 重新打开。' : '';
     throw new Error('SSH 会话已结束，退出码 ' + (result.status ?? result.signal ?? '?') + '。' + hint);
   }
 }

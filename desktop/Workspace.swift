@@ -11,6 +11,14 @@ struct Host: Codable, Identifiable, Hashable {
     let auth: String
     let services: [String]
     var keyLabel: String? = nil
+
+    // Match verifySessionTarget without putting service names or imported labels in argv.
+    fileprivate func expectedTarget() throws -> String {
+        let target = Host(name: name, alias: alias, hostname: hostname, username: username,
+                          identityFile: identityFile, configFile: configFile, port: port,
+                          auth: auth, services: [])
+        return String(decoding: try JSONEncoder().encode(target), as: UTF8.self)
+    }
 }
 
 struct ServerGroup: Codable, Identifiable, Hashable {
@@ -133,9 +141,8 @@ final class Workspace: ObservableObject {
 
     func inspect(_ host: Host, kind: ServerInspection) async throws -> String {
         struct Report: Decodable { let summary: String }
-        let expected = try JSONEncoder().encode(host)
         let args = ["host", "inspect", host.name, "--kind", kind.rawValue,
-                    "--expected", String(decoding: expected, as: UTF8.self)]
+                    "--expected", try host.expectedTarget()]
         let raw = try await CLIRuntime().run(args, cancellable: true)
         guard let report = try? JSONDecoder().decode(Report.self, from: Data(raw.utf8)),
               !report.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -229,17 +236,17 @@ final class Workspace: ObservableObject {
         try launchSystemTerminal([invocation.executable] + invocation.arguments)
     }
 
-    static func sftpProcess(for host: String) throws -> Process {
+    static func sftpProcess(for host: Host) throws -> Process {
         let runtime = try CLIRuntime()
         let process = Process()
         process.executableURL = runtime.node
-        process.arguments = [runtime.cli.path, "sftp", "session", host]
+        process.arguments = [runtime.cli.path, "sftp", "session", host.name, "--expected", try host.expectedTarget()]
         return process
     }
 
     static func terminalCommand(_ host: Host, verify: Bool = false, chineseQueries: Bool = false) throws -> (executable: String, arguments: [String]) {
         let runtime = try CLIRuntime()
-        var arguments = [runtime.cli.path, "host", "connect", host.name]
+        var arguments = [runtime.cli.path, "host", "connect", host.name, "--expected", try host.expectedTarget()]
         if verify { arguments.append("--verify") }
         if chineseQueries { arguments.append("--chinese-queries") }
         return (runtime.node.path, arguments)

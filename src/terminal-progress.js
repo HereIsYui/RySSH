@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, constants, mkdtempSync, openSync, readSync, rmdirSync, unlinkSync, writeSync } from 'node:fs';
+import { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -37,6 +38,7 @@ function diagnosticReporter(report) {
       else if (/^(?:[^ ]+: )?Permission denied \([\w,-]+\)\.?$/.test(line) ||
                /^(?:[^ ]+: )?Too many authentication failures/.test(line)) failure ??= 'auth_failed';
       else if (/^ssh: Could not resolve hostname /.test(line)) failure ??= 'dns_error';
+      else if (/^Timeout, server .+ not responding\.?$/.test(line)) failure = 'server_unresponsive';
       else if (/^(?:ssh: connect to host .*?: |Connection )(?:Connection )?(?:timed out|Operation timed out)\b/i.test(line)) failure ??= 'timeout';
       else if (/^ssh: connect to host .*?: Connection refused\.?$/.test(line)) failure ??= 'connection_refused';
       else if (/^ssh: connect to host .*?: (?:No route to host|[NH]ost is down|Network is unreachable)\.?$/.test(line)) failure ??= 'unreachable';
@@ -48,7 +50,9 @@ function diagnosticReporter(report) {
     },
 
     finish(status) {
-      if (phase < 4 && status !== 0) report(failure ?? 'failed');
+      const sessionStarted = phase === 4;
+      if (status !== 0 && (!sessionStarted || failure === 'server_unresponsive')) report(failure ?? 'failed');
+      return sessionStarted;
     },
   };
 }
@@ -57,11 +61,10 @@ function openDiagnostics() {
   const directory = mkdtempSync(join(tmpdir(), 'ryssh-connection-'));
   const path = join(directory, 'ssh-log');
   let fd;
+  let reader;
   function close() {
-    if (fd !== undefined) {
-      closeSync(fd);
-      fd = undefined;
-    }
+    if (reader) reader.destroy(); // Socket owns the FIFO descriptor.
+    else if (fd !== undefined) closeSync(fd);
     try { unlinkSync(path); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     rmdirSync(directory);
   }
@@ -71,7 +74,9 @@ function openDiagnostics() {
     // Keep a read/write handle so OpenSSH can open its writer immediately.
     // A FIFO bounds memory and avoids writing verbose logs to disk.
     fd = openSync(path, constants.O_RDWR | constants.O_NONBLOCK);
-    return { fd, path, close };
+    // Watch the FIFO for readability instead of waking up every idle SSH tab.
+    reader = new Socket({ fd, readable: true, writable: false });
+    return { fd, path, reader, close };
   } catch (error) {
     close();
     throw error;
@@ -86,10 +91,31 @@ export function emitConnectionEvent(token, code) {
 export async function runDesktopConnection(args, env, token) {
   const reporter = diagnosticReporter(code => emitConnectionEvent(token, code));
   const diagnostics = openDiagnostics();
-  const chunk = Buffer.alloc(8192);
+  const { reader } = diagnostics;
   let partial = '';
   let oversized = false;
-  function drain() {
+  function consume(chunk) {
+    const pieces = chunk.toString('utf8').split('\n');
+    for (const [index, piece] of pieces.entries()) {
+      oversized ||= partial.length + piece.length > 8192;
+      if (!oversized) partial += piece;
+      if (index === pieces.length - 1) break;
+      if (!oversized) reporter.line(partial.trimEnd());
+      partial = '';
+      oversized = false;
+    }
+  }
+  function readBuffered() {
+    let data;
+    while ((data = reader.read()) !== null) consume(data);
+  }
+  function drainOnExit() {
+    if (reader.destroyed) return;
+    // The child can exit before the last readable event. Drain both buffers
+    // without waiting for EOF: our own O_RDWR handle keeps a writer open.
+    reader.pause();
+    readBuffered();
+    const chunk = Buffer.alloc(8192);
     for (let attempt = 0; attempt < 8; attempt++) {
       let size;
       try { size = readSync(diagnostics.fd, chunk, 0, chunk.length, null); }
@@ -99,35 +125,27 @@ export async function runDesktopConnection(args, env, token) {
         return;
       }
       if (!size) return;
-      const pieces = chunk.toString('utf8', 0, size).split('\n');
-      for (const [index, piece] of pieces.entries()) {
-        oversized ||= partial.length + piece.length > 8192;
-        if (!oversized) partial += piece;
-        if (index === pieces.length - 1) break;
-        if (!oversized) reporter.line(partial.trimEnd());
-        partial = '';
-        oversized = false;
-      }
+      consume(chunk.subarray(0, size));
     }
   }
-  const child = spawn('/usr/bin/ssh', ['-vv', '-E', diagnostics.path, ...args], { stdio: 'inherit', env });
   const signals = ['SIGHUP', 'SIGINT', 'SIGTERM'];
+  let child;
   const forward = signal => { child.kill(signal); };
-  // Swift closes the PTY's process group. Forward CLI-only termination too
-  // and keep the diagnostic pipe alive until the SSH child has stopped.
-  for (const signal of signals) process.on(signal, forward);
-  const timer = setInterval(drain, 25);
   try {
+    child = spawn('/usr/bin/ssh', ['-vv', '-E', diagnostics.path, ...args], { stdio: 'inherit', env });
+    reader.on('readable', readBuffered);
+    reader.on('error', () => child.kill());
+    // Swift closes the PTY's process group. Forward CLI-only termination too
+    // and keep the diagnostic pipe alive until the SSH child has stopped.
+    for (const signal of signals) process.on(signal, forward);
     const result = await new Promise(resolve => {
       child.once('error', error => resolve({ error }));
       child.once('close', (status, signal) => resolve({ status, signal }));
     });
-    drain();
+    drainOnExit();
     if (!oversized && partial) reporter.line(partial.trimEnd());
-    reporter.finish(result.status);
-    return result;
+    return { ...result, sessionStarted: reporter.finish(result.status) };
   } finally {
-    clearInterval(timer);
     for (const signal of signals) process.off(signal, forward);
     diagnostics.close();
   }

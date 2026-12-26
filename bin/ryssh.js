@@ -8,6 +8,7 @@ import { identitySelections, mapHostKeys } from '../src/identity-files.js';
 import { readAliases } from '../src/import-ssh.js';
 import { managePassword } from '../src/ssh-passwords.js';
 import { connectTerminal } from '../src/terminal.js';
+import { emitConnectionEvent } from '../src/terminal-progress.js';
 
 const help = `RySSH · 服务器清单与本机 MCP
 
@@ -59,6 +60,20 @@ const findHost = (db, name) => {
   if (!host) throw new Error('清单中找不到主机 ' + name);
   return host;
 };
+
+// Desktop tabs pin their targets. A plain CLI invocation selects the current inventory entry.
+async function sessionHost(db, name, expectedJSON) {
+  if (expectedJSON === undefined) return findHost(db, name);
+  const { verifySessionTarget } = await import('../src/inspection.js');
+  const host = findHost(db, name);
+  try {
+    verifySessionTarget(host, JSON.parse(expectedJSON));
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new Error('缺少有效的会话主机资料，请从服务器列表重新打开。');
+    throw new Error('这台主机的连接资料已更改，请从服务器列表重新打开。');
+  }
+  return host;
+}
 
 function hostCommand(db, verb, argv) {
   if (verb === 'add' || verb === 'update') {
@@ -122,11 +137,9 @@ function hostCommand(db, verb, argv) {
     if (!o.hostname || !o.user || !o.auth) throw new Error('请提供目标地址、用户名和当前认证方式。');
     console.log(db.passwordTarget({ name, hostname: o.hostname, username: o.user,
       port: Number(o.port ?? 22), auth: o.auth }, o.apply));
-  } else if (verb === 'password' || verb === 'connect') {
-    const [o, [name]] = args(argv, verb === 'password' ? { forget: flag } : { verify: flag, 'chinese-queries': flag }, 1);
-    const host = findHost(db, name);
-    if (verb === 'password') managePassword(host, o.forget ? 'forget' : 'save');
-    else return connectTerminal(host, o.verify, o['chinese-queries']);
+  } else if (verb === 'password') {
+    const [o, [name]] = args(argv, { forget: flag }, 1);
+    managePassword(findHost(db, name), o.forget ? 'forget' : 'save');
   } else if (verb === 'remove') {
     const [, [name]] = args(argv, {}, 1);
     if (!db.removeHost(name)) throw new Error('没有这台主机。');
@@ -176,6 +189,19 @@ async function main(argv) {
   const { openStore } = await import('../src/store.js');
   const db = openStore();
   try {
+    if (command === 'host' && verb === 'connect') {
+      const [o, [name]] = args(rest, { verify: flag, 'chinese-queries': flag, expected: option }, 1);
+      let host;
+      try {
+        host = await sessionHost(db, name, o.expected);
+      } catch (error) {
+        if (o.expected === undefined) throw error;
+        const token = process.env.RYSSH_CONNECTION_TOKEN;
+        if (/^[0-9a-f]{32}$/.test(token ?? '')) emitConnectionEvent(token, 'target_changed');
+        throw error;
+      }
+      return connectTerminal(host, o.verify, o['chinese-queries']);
+    }
     if (command === 'host' && verb === 'inspect') {
       const [o, [name]] = args(rest, { kind: option, expected: option }, 1);
       const controller = new AbortController();
@@ -196,9 +222,9 @@ async function main(argv) {
     }
     if (command === 'group') return groupCommand(db, verb, rest);
     if (command === 'sftp' && verb === 'session') {
-      const [, [name]] = args(rest, {}, 1);
+      const [o, [name]] = args(rest, { expected: option }, 1);
       const { serveSftp } = await import('../src/sftp-session.js');
-      return serveSftp(findHost(db, name));
+      return serveSftp(await sessionHost(db, name, o.expected));
     }
     if (command === 'sftp') {
       if (!['list','upload','download'].includes(verb)) throw new Error('SFTP 支持 list、upload 和 download。');

@@ -31,7 +31,7 @@ struct SFTPPane: View {
 
     var body: some View {
         RemoteBrowser(host: host, onBusyChanged: onBusyChanged)
-            .id(host.name)
+            .id(host)
     }
 }
 
@@ -53,7 +53,7 @@ private struct RemoteBrowser: View {
     init(host: Host, onBusyChanged: @escaping (Bool) -> Void) {
         self.host = host
         self.onBusyChanged = onBusyChanged
-        _connection = StateObject(wrappedValue: SFTPConnection { try Workspace.sftpProcess(for: host.name) })
+        _connection = StateObject(wrappedValue: SFTPConnection { try Workspace.sftpProcess(for: host) })
     }
 
     private var selectedFile: RemoteEntry? {
