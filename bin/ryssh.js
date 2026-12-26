@@ -24,12 +24,13 @@ const help = `RySSH · 服务器清单与本机 MCP
   ryssh host map-key 密钥标签 --identity 本机私钥路径    为同一标签下尚未选文件的主机指定私钥
   ryssh host map-keys --mapping '["标签","/本机私钥路径"]'  可重复指定标签，一次保存
   ryssh host connect 名称 [--verify] [--chinese-queries]  打开 SSH；可在 Bash 中使用中文查询
+  ryssh host exec 名称 --command 命令 [--cwd 目录] [--timeout 秒] 在远端执行非交互式命令
   ryssh host list | host remove 名称
   ryssh termius preview --file 清单 [--group 默认分组]   预览 Termius CSV 或 OpenSSH 配置
   ryssh termius import --file 清单 --snapshot 预览摘要   确认导入，沿用预览时的分组和密钥映射参数
      可重复 --identity-map '["密钥标签","/绝对路径/私钥文件"]'
   ryssh sftp list 名称 --remote 远端目录
-  ryssh sftp upload|download 名称 --remote 远端文件 --local 本机文件
+  ryssh sftp upload|download 名称 --remote 远端文件 --local 本机文件 [--overwrite]
   ryssh group add 组名 主机 ...                       加入成员，自动创建分组
   ryssh group drop 组名 主机 ...                      移出指定成员
   ryssh group set 组名 [主机 ...]                     替换全部成员，可创建空组
@@ -202,6 +203,28 @@ async function main(argv) {
       }
       return connectTerminal(host, o.verify, o['chinese-queries']);
     }
+    if (command === 'host' && verb === 'exec') {
+      const [o, [name]] = args(rest, { command: option, cwd: option, timeout: option }, 1);
+      if (!o.command) throw new Error('请通过 --command 指定要执行的远端命令。');
+      const timeoutSec = o.timeout === undefined ? 60 : Number(o.timeout);
+      if (!Number.isInteger(timeoutSec) || timeoutSec < 1 || timeoutSec > 300) {
+        throw new Error('超时时间必须是 1 到 300 秒的整数。');
+      }
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      process.once('SIGTERM', cancel);
+      try {
+        const { runCommand } = await import('../src/ssh.js');
+        const result = await runCommand(findHost(db, name), o.command, {
+          cwd: o.cwd, timeoutMs: timeoutSec * 1000, signal: controller.signal,
+        });
+        print(result);
+        if (!result.ok) process.exitCode = result.code || 1;
+        return;
+      } finally {
+        process.off('SIGTERM', cancel);
+      }
+    }
     if (command === 'host' && verb === 'inspect') {
       const [o, [name]] = args(rest, { kind: option, expected: option }, 1);
       const controller = new AbortController();
@@ -230,11 +253,18 @@ async function main(argv) {
       if (!['list','upload','download'].includes(verb)) throw new Error('SFTP 支持 list、upload 和 download。');
       const opts = { remote: option };
       if (verb !== 'list') opts.local = option;
-      if (verb === 'download') opts['replace-local'] = flag;
+      if (verb === 'upload') opts.overwrite = flag;
+      if (verb === 'download') {
+        opts['replace-local'] = flag;
+        opts.overwrite = flag;
+      }
       const [o, [name]] = args(rest, opts, 1);
       if (verb !== 'list' && (!o.remote || !o.local)) throw new Error('传输需要 --remote 和 --local 文件路径。');
       const { sftpOperation } = await import('../src/sftp.js');
-      return print(await sftpOperation(findHost(db, name), verb, o.remote || '.', o.local, { replaceLocal: !!o['replace-local'] }));
+      return print(await sftpOperation(findHost(db, name), verb, o.remote || '.', o.local, {
+        replaceLocal: Boolean(o['replace-local'] || o.overwrite),
+        overwrite: Boolean(o.overwrite),
+      }));
     }
     if (command === 'setup') {
       const [o] = args(argv.slice(1), projectOption, 0);

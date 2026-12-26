@@ -75,7 +75,10 @@ async function upload(request, target, source, options) {
     const existing = await request('lstat', target).catch((error) => {
       if (error.code !== 2) throw error;
     });
-    if (existing) throw new Error('远端已存在同名文件，请改用其他文件名。');
+    if (existing) {
+      if (options.overwrite !== true) throw new Error('远端已存在同名文件，请改用其他文件名。');
+      if (existing.isDirectory()) throw new Error('远端目标路径是目录，无法覆盖写入。');
+    }
     const created = Math.floor(Date.now() / 1000);
     options.signal?.throwIfAborted();
     const handle = await request('open', temp, 'wx', { mode: 0o600, atime: created, mtime: created });
@@ -93,9 +96,20 @@ async function upload(request, target, source, options) {
       await request('close', handle);
     }
     // SFTP v3 RENAME rejects an existing destination, even if it appeared
-    // after the lstat above. The OpenSSH posix-rename extension would overwrite.
+    // after the lstat above. When overwrite is explicitly requested, use the
+    // OpenSSH posix-rename extension and fall back to unlink + rename.
     options.signal?.throwIfAborted();
-    await request('rename', temp, target);
+    if (options.overwrite === true) {
+      try {
+        await request('ext_openssh_rename', temp, target);
+      } catch (error) {
+        if (error.code !== 8 && !/not supported|unsupported|EOPNOTSUPP/i.test(error.message)) throw error;
+        if (existing) await request('unlink', target);
+        await request('rename', temp, target);
+      }
+    } else {
+      await request('rename', temp, target);
+    }
     ownsTemp = false;
     return { bytes: initial.size };
   } catch (error) {

@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { runQuery } from '../src/ssh.js';
+import { runCommand, runQuery } from '../src/ssh.js';
 
 const host = { name: '测试机', hostname: 'test.example', username: 'reader', port: 2222, services: ['web.service'] };
 const spawn = childProcess.spawn;
@@ -145,4 +145,28 @@ test('the total timeout terminates a silent SSH process', async t => {
   const failure = await pending;
   assert.equal(failure.ok, false);
   assert.equal(failure.reason, 'timeout');
+});
+
+test('runCommand executes shell commands with cwd quoting, exit codes, truncation and timeout', async t => {
+  const simulated = simulateSsh(t, 'process.stdout.write("deploy ok\\n")');
+  const result = await runCommand(host, 'systemctl restart app.service', { cwd: "/srv/my'app" });
+  assert.deepEqual(result, {
+    host: host.name, ok: true, stdout: 'deploy ok\n', stderr: '', code: 0, reason: null, truncated: false,
+  });
+  const [, args] = simulated.mock.calls[0].arguments;
+  assert.equal(args.at(-2), host.hostname);
+  assert.equal(args.at(-1), "cd -- '/srv/my'\\''app' || exit $?\nsystemctl restart app.service");
+  simulated.mock.restore();
+
+  simulateSsh(t, 'process.stdout.write("a".repeat(200)); process.stderr.write("warn"); process.exitCode = 2');
+  const capped = await runCommand(host, 'echo big', { maxOutputBytes: 64 });
+  assert.equal(capped.ok, false);
+  assert.equal(capped.code, 2);
+  assert.equal(capped.reason, 'remote_error');
+  assert.equal(capped.truncated, true);
+  assert.equal(Buffer.byteLength(capped.stdout), 64);
+  assert.equal(capped.stderr, 'warn');
+
+  await assert.rejects(runCommand(host, '   '), /命令无效/);
+  await assert.rejects(runCommand(host, 'ls', { timeoutMs: 500 }), /超时时间/);
 });

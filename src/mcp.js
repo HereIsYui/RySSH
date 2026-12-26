@@ -3,7 +3,8 @@ import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { runQuery } from './ssh.js';
+import { runCommand, runQuery } from './ssh.js';
+import { sftpOperation } from './sftp.js';
 import { openStore } from './store.js';
 
 const PAGE_SIZE = 12;
@@ -22,6 +23,7 @@ const selectedHost = {
 };
 const service = z.string().min(1).describe('list_servers 返回的已配置服务名，按原样传入。');
 const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true };
+const writeAnnotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: false };
 
 function reply(data, isError = false) {
   return { content: [{ type: 'text', text: JSON.stringify(data) }], isError };
@@ -88,15 +90,15 @@ function summarize(host, result, budget, action) {
   const stdout = cleanOutput(result.stdout);
   const stderr = cleanOutput(result.stderr);
   const errBudget = Math.min(Buffer.byteLength(stderr), Math.ceil(budget / 2));
-  const out = clip(stdout, budget - errBudget, action === 'service_logs');
+  const out = clip(stdout, budget - errBudget, action === 'service_logs' || action === 'run_command');
   const err = clip(stderr, budget - Buffer.byteLength(out));
   return {
     host: host.name, ok: result.ok, code: result.code, reason: result.reason,
-    stdout: out, stderr: err, truncated: result.reason === 'output_limit' || out !== stdout || err !== stderr,
+    stdout: out, stderr: err, truncated: Boolean(result.truncated) || result.reason === 'output_limit' || out !== stdout || err !== stderr,
   };
 }
 
-export async function startMcp({ query = runQuery, allHosts = false } = {}) {
+export async function startMcp({ query = runQuery, exec = runCommand, sftp = sftpOperation, allHosts = false } = {}) {
   const project = process.cwd();
   const db = openStore();
   const availableHosts = () => allHosts ? db.listHosts() : db.getBoundHosts(project);
@@ -191,6 +193,126 @@ export async function startMcp({ query = runQuery, allHosts = false } = {}) {
   register('service_status', '查询 systemd 服务的运行状态。', 'service_status', { service });
   register('service_logs', '读取指定 systemd 服务近期的日志。输出可能经过截断，truncated 为 true 时可缩小主机范围或条数。', 'service_logs', {
     service, lines: z.number().int().min(1).max(200).optional().describe('每台主机返回的最近日志条数，默认 50，最多 200。'),
+  });
+
+  function resolveSingleHost(name) {
+    const host = availableHosts().find((entry) => entry.name === name);
+    if (host) return { host };
+    const error = allHosts
+      ? '找不到指定的服务器。请用 list_servers 查看可用名称。'
+      : '目标服务器未绑定到此项目，本次操作未执行。请用 list_servers 查看可用名称。';
+    return { error: reply({ error }, true) };
+  }
+
+  server.registerTool('run_command', {
+    description: '在指定服务器上执行非交互式 Shell 命令（如部署、重启服务、执行迁移或排查问题）。每次仅连接一台服务器。',
+    inputSchema: z.object({
+      ...selectedHost,
+      command: z.string().min(1).describe('要在远端服务器执行的非交互式 Shell 命令。'),
+      cwd: z.string().min(1).optional().describe('可选的远端工作目录。'),
+      timeout: z.number().int().min(1).max(300).optional().describe('命令超时时间（秒），默认 60，最大 300。'),
+    }).strict(),
+    annotations: writeAnnotations,
+  }, async ({ host: hostName, command, cwd, timeout }, { signal }) => {
+    const resolved = resolveSingleHost(hostName);
+    if (resolved.error) return resolved.error;
+    const { host } = resolved;
+    const summary = await limited(async () => {
+      if (signal.aborted) return { host: host.name, ok: false, reason: 'cancelled', stdout: '', stderr: '已取消远端命令执行。', code: null, truncated: false };
+      try {
+        const liveHost = availableHosts().find((entry) => entry.name === host.name);
+        if (!isDeepStrictEqual(host, liveHost)) {
+          const stderr = allHosts ? '排队期间服务器或连接资料已变化，已跳过。' : '排队期间主机绑定或连接资料已变化，已跳过。';
+          return { host: host.name, ok: false, reason: allHosts ? 'host_changed' : 'binding_changed', stdout: '', stderr, code: null, truncated: false };
+        }
+        return summarize(host, await exec(liveHost, command, { cwd, timeoutMs: (timeout ?? 60) * 1000, signal }), OUTPUT_BYTES, 'run_command');
+      } catch (error) {
+        return { host: host.name, ok: false, reason: 'command_failed', stdout: '', stderr: cleanOutput(error?.message || '无法执行远端命令，请检查服务器配置。'), code: null, truncated: false };
+      }
+    });
+    return reply(summary, !summary.ok);
+  });
+
+  server.registerTool('sftp_list', {
+    description: '通过 SFTP 列出指定服务器上的远端目录内容。',
+    inputSchema: z.object({
+      ...selectedHost,
+      remote_path: z.string().min(1).optional().describe('远端目录路径，默认为 "."（登录主目录）。'),
+    }).strict(),
+    annotations,
+  }, async ({ host: hostName, remote_path }, { signal }) => {
+    const resolved = resolveSingleHost(hostName);
+    if (resolved.error) return resolved.error;
+    const { host } = resolved;
+    return limited(async () => {
+      if (signal.aborted) return reply({ host: host.name, ok: false, reason: 'cancelled', error: '已取消 SFTP 目录查询。' }, true);
+      try {
+        const liveHost = availableHosts().find((entry) => entry.name === host.name);
+        if (!isDeepStrictEqual(host, liveHost)) {
+          return reply({ host: host.name, ok: false, reason: allHosts ? 'host_changed' : 'binding_changed', error: '排队期间服务器或连接资料已变化，已跳过。' }, true);
+        }
+        const listing = await sftp(liveHost, 'list', remote_path ?? '.', undefined, { signal });
+        return reply({ host: host.name, ok: true, ...listing });
+      } catch (error) {
+        return reply({ host: host.name, ok: false, error: cleanOutput(error?.message || 'SFTP 目录读取失败。') }, true);
+      }
+    });
+  });
+
+  server.registerTool('sftp_upload', {
+    description: '通过 SFTP 将本机文件上传到指定服务器的远端路径。',
+    inputSchema: z.object({
+      ...selectedHost,
+      local_path: z.string().min(1).describe('本机源文件的绝对路径。'),
+      remote_path: z.string().min(1).describe('远端目标文件的绝对路径。'),
+      overwrite: z.boolean().optional().describe('远端已存在同名文件时是否覆盖，默认 false。'),
+    }).strict(),
+    annotations: writeAnnotations,
+  }, async ({ host: hostName, local_path, remote_path, overwrite }, { signal }) => {
+    const resolved = resolveSingleHost(hostName);
+    if (resolved.error) return resolved.error;
+    const { host } = resolved;
+    return limited(async () => {
+      if (signal.aborted) return reply({ host: host.name, ok: false, reason: 'cancelled', error: '已取消 SFTP 上传。' }, true);
+      try {
+        const liveHost = availableHosts().find((entry) => entry.name === host.name);
+        if (!isDeepStrictEqual(host, liveHost)) {
+          return reply({ host: host.name, ok: false, reason: allHosts ? 'host_changed' : 'binding_changed', error: '排队期间服务器或连接资料已变化，已跳过。' }, true);
+        }
+        const result = await sftp(liveHost, 'upload', remote_path, local_path, { overwrite: Boolean(overwrite), signal });
+        return reply({ host: host.name, ok: true, local_path, remote_path, bytes: result.bytes });
+      } catch (error) {
+        return reply({ host: host.name, ok: false, error: cleanOutput(error?.message || 'SFTP 文件上传失败。') }, true);
+      }
+    });
+  });
+
+  server.registerTool('sftp_download', {
+    description: '通过 SFTP 将指定服务器上的远端文件下载到本机路径。',
+    inputSchema: z.object({
+      ...selectedHost,
+      remote_path: z.string().min(1).describe('远端源文件的绝对路径。'),
+      local_path: z.string().min(1).describe('本机目标文件的绝对路径。'),
+      overwrite: z.boolean().optional().describe('本机已存在同名文件时是否覆盖，默认 false。'),
+    }).strict(),
+    annotations: writeAnnotations,
+  }, async ({ host: hostName, remote_path, local_path, overwrite }, { signal }) => {
+    const resolved = resolveSingleHost(hostName);
+    if (resolved.error) return resolved.error;
+    const { host } = resolved;
+    return limited(async () => {
+      if (signal.aborted) return reply({ host: host.name, ok: false, reason: 'cancelled', error: '已取消 SFTP 下载。' }, true);
+      try {
+        const liveHost = availableHosts().find((entry) => entry.name === host.name);
+        if (!isDeepStrictEqual(host, liveHost)) {
+          return reply({ host: host.name, ok: false, reason: allHosts ? 'host_changed' : 'binding_changed', error: '排队期间服务器或连接资料已变化，已跳过。' }, true);
+        }
+        const result = await sftp(liveHost, 'download', remote_path, local_path, { replaceLocal: Boolean(overwrite), signal });
+        return reply({ host: host.name, ok: true, remote_path, local_path, bytes: result.bytes });
+      } catch (error) {
+        return reply({ host: host.name, ok: false, error: cleanOutput(error?.message || 'SFTP 文件下载失败。') }, true);
+      }
+    });
   });
 
   const transport = new StdioServerTransport();

@@ -65,7 +65,7 @@ struct MCPConnectionPane: View {
                         VStack(alignment: .leading, spacing: 5) {
                             Text("连接后试一试").font(.headline).foregroundStyle(DeskPalette.ink)
                             Text("在对话中输入「列出 RySSH 的服务器」，再指定主机名，例如「查一下商城测试机的磁盘使用率」。")
-                            Text("客户端可查询这台 Mac 上的 RySSH 清单。通过 SSH 代理登录时，客户端需能向本地服务器进程传入 SSH_AUTH_SOCK。")
+                            Text("此配置允许客户端访问清单中的全部主机、执行命令和传输文件。通过 SSH 代理登录时，客户端需能向本地服务器进程传入 SSH_AUTH_SOCK。")
                                 .font(.caption)
                         }
                         .font(.callout).foregroundStyle(DeskPalette.muted)

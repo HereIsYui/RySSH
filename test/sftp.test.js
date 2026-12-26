@@ -54,6 +54,14 @@ test('OpenSSH SFTP subsystem round-trips binary and empty files, with Unicode an
   await writeFile(source, '');
   await assert.rejects(sftpOperation(host, 'upload', target, source), /已存在/);
   assert.deepEqual(await readFile(target), data);
+  const replacedData = Buffer.from('updated deployment artifact');
+  await writeFile(source, replacedData);
+  assert.equal((await sftpOperation(host, 'upload', target, source, { overwrite: true })).bytes, replacedData.length);
+  assert.deepEqual(await readFile(target), replacedData);
+  await assert.rejects(sftpOperation(host, 'upload', join(remote, '子目录'), source, { overwrite: true }), /目录/);
+  await writeFile(source, data);
+  assert.equal((await sftpOperation(host, 'upload', target, source, { overwrite: true })).bytes, data.length);
+  await writeFile(source, '');
   assert.equal((await sftpOperation(host, 'upload', join(remote, '空'), source)).bytes, 0);
   assert.equal((await sftpOperation(host, 'download', target, output)).bytes, data.length);
   assert.deepEqual(await readFile(output), data);
@@ -128,7 +136,8 @@ test('file browser reuses one connection, reports confirmed bytes, cancels clean
   await writeFile(source, bytes);
   await writeFile(destination, 'original');
   const children = [];
-  t.mock.method(childProcess, 'spawn', (_bin, _args, options) => {
+  t.mock.method(childProcess, 'spawn', (_bin, args, options) => {
+    assert.ok(args.includes('ServerAliveInterval=30'));
     const child = spawn(executable, ['-d', remote], options);
     children.push(child);
     return child;
@@ -144,7 +153,7 @@ test('file browser reuses one connection, reports confirmed bytes, cancels clean
   const input = new PassThrough();
   const output = new PassThrough();
   const events = createInterface({ input: output })[Symbol.asyncIterator]();
-  const session = serveSftp(host, input, output);
+  const session = serveSftp({ name: 'SFTP fixture', hostname: '127.0.0.1' }, input, output);
   t.after(async () => { input.end(); await session; output.end(); });
 
   function send(message) { input.write(JSON.stringify(message) + '\n'); }

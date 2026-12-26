@@ -62,8 +62,14 @@ test('stdio tools isolate bindings, paginate batches and reload group membership
     });
     await client.connect(transport);
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map(({ name }) => name).sort(), ['disk_usage', 'list_servers', 'service_logs', 'service_status']);
-    assert.ok(tools.every((tool) => tool.annotations.readOnlyHint));
+    assert.deepEqual(tools.map(({ name }) => name).sort(), [
+      'disk_usage', 'list_servers', 'run_command', 'service_logs', 'service_status',
+      'sftp_download', 'sftp_list', 'sftp_upload',
+    ]);
+    const readOnlyTools = new Set(['disk_usage', 'list_servers', 'service_logs', 'service_status', 'sftp_list']);
+    for (const tool of tools) {
+      assert.equal(Boolean(tool.annotations.readOnlyHint), readOnlyTools.has(tool.name), tool.name);
+    }
     const list = (await call('list_servers')).data;
     assert.equal(list.total, 14);
     assert.deepEqual(list.servers.find((s) => s.name === testing[0]),
@@ -222,6 +228,77 @@ test('all-hosts stdio works without project bindings and restricts every query t
     assert.deepEqual(JSON.parse(current.content[0].text).servers.map(({ name }) => name), ['备用机', '新机器']);
   } finally {
     await Promise.allSettled([client.close(), cliClient.close()]);
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('operational MCP tools execute commands and SFTP with host isolation and secret redaction', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ryssh-mcp-ops-'));
+  const home = join(dir, 'inventory');
+  const project = join(dir, 'proj');
+  mkdirSync(project);
+  const db = openStore(home);
+  const client = new Client({ name: 'ryssh-ops-client', version: '1.0' });
+  const env = { RYSSH_HOME: home };
+  try {
+    db.putHost({ name: '应用服', hostname: 'app.example', username: 'deploy' });
+    db.putHost({ name: '未绑定服', hostname: 'other.example', username: 'deploy' });
+    db.setGroup('生产', ['应用服']);
+    db.bindProject(project, ['生产']);
+
+    const fakeExec = async (host, command, options) => ({
+      host: host.name, ok: true, code: 0, reason: null, truncated: false,
+      stdout: JSON.stringify({ host: host.name, command, cwd: options.cwd, timeoutMs: options.timeoutMs }) + '\npassword=super-secret-val',
+      stderr: '',
+    });
+    const fakeSftp = async (host, action, remotePath, localPath, options) => {
+      if (action === 'list') return { path: remotePath, entries: [{ name: 'app.jar', kind: 'file', size: 123, mtime: 1 }] };
+      return { bytes: 42, action, remotePath, localPath, overwrite: options.overwrite, replaceLocal: options.replaceLocal };
+    };
+    const mcp = new URL('../src/mcp.js', import.meta.url).href;
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, cwd: project, env, stderr: 'pipe',
+      args: ['--input-type=module', '-e',
+        'import { startMcp } from ' + JSON.stringify(mcp) + '; await startMcp({exec:' + fakeExec.toString() + ',sftp:' + fakeSftp.toString() + '})'],
+    }));
+    const call = async (name, args) => {
+      const res = await client.callTool({ name, arguments: args });
+      return { failed: Boolean(res.isError), data: JSON.parse(res.content[0].text) };
+    };
+
+    const execOk = await call('run_command', { host: '应用服', command: 'systemctl restart app', cwd: '/opt/app', timeout: 120 });
+    assert.equal(execOk.failed, false);
+    assert.equal(execOk.data.ok, true);
+    assert.match(execOk.data.stdout, /systemctl restart app/);
+    assert.match(execOk.data.stdout, /\[已隐藏\]/);
+    assert.doesNotMatch(execOk.data.stdout, /super-secret-val/);
+
+    const execDenied = await call('run_command', { host: '未绑定服', command: 'whoami' });
+    assert.equal(execDenied.failed, true);
+
+    const listed = await call('sftp_list', { host: '应用服', remote_path: '/opt/app' });
+    assert.equal(listed.failed, false);
+    assert.equal(listed.data.entries[0].name, 'app.jar');
+
+    const uploaded = await call('sftp_upload', {
+      host: '应用服', local_path: '/tmp/app.jar', remote_path: '/opt/app/app.jar', overwrite: true,
+    });
+    assert.equal(uploaded.failed, false);
+    assert.equal(uploaded.data.bytes, 42);
+
+    const downloaded = await call('sftp_download', {
+      host: '应用服', remote_path: '/opt/app/app.jar', local_path: '/tmp/out.jar', overwrite: true,
+    });
+    assert.equal(downloaded.failed, false);
+    assert.equal(downloaded.data.bytes, 42);
+
+    const sftpDenied = await call('sftp_upload', {
+      host: '未绑定服', local_path: '/tmp/a', remote_path: '/tmp/b',
+    });
+    assert.equal(sftpDenied.failed, true);
+  } finally {
+    await client.close();
     db.close();
     rmSync(dir, { recursive: true, force: true });
   }

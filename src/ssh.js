@@ -162,3 +162,124 @@ export async function runQuery(host, action, params = {}, signal) {
     });
   });
 }
+
+function shellQuote(value) {
+  return "'" + value.replace(/'/g, "'\\''") + "'";
+}
+
+const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
+const MAX_COMMAND_TIMEOUT_MS = 300_000;
+const DEFAULT_COMMAND_OUTPUT_LIMIT = 256 * 1024;
+
+/** Runs a non-interactive shell command on the remote host using the system's OpenSSH. */
+export async function runCommand(host, command, {
+  cwd,
+  timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
+  maxOutputBytes = DEFAULT_COMMAND_OUTPUT_LIMIT,
+  signal,
+} = {}) {
+  host = checkedHost(host);
+  if (typeof command !== 'string' || !command.trim() || command.includes('\0')) {
+    throw new Error('远端命令无效。');
+  }
+  if (cwd !== undefined && (typeof cwd !== 'string' || !cwd || cwd.includes('\0'))) {
+    throw new Error('工作目录无效。');
+  }
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > MAX_COMMAND_TIMEOUT_MS) {
+    throw new Error('超时时间必须是 1 到 300 秒。');
+  }
+  const remoteCommand = cwd ? `cd -- ${shellQuote(cwd)} || exit $?\n${command}` : command;
+  try {
+    if (host.identityFile) await resolveIdentityFile(host);
+  } catch (error) {
+    return { host: host.name, ok: false, stdout: '', stderr: error.message, code: null, reason: 'ssh_error', truncated: false };
+  }
+  const args = sshArguments(host, remoteCommand);
+  signal?.throwIfAborted();
+  const env = { ...process.env, LC_ALL: 'C' };
+  if (host.auth === 'keychain') Object.assign(env, passwordEnvironment(host));
+  const stderrLimit = Math.min(maxOutputBytes, 64 * 1024);
+  return new Promise(resolve => {
+    const child = childProcess.spawn('/usr/bin/ssh', args, { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const stdout = [];
+    const stderr = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let truncated = false;
+    let stopped = null;
+
+    function stop(reason) {
+      if (stopped) return;
+      stopped = reason;
+      if (child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          child.kill('SIGKILL');
+        }
+      }
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }
+
+    child.stdout.on('data', chunk => {
+      if (stopped) return;
+      const remaining = maxOutputBytes - stdoutBytes;
+      if (remaining <= 0) { truncated = true; return; }
+      if (chunk.length > remaining) {
+        stdout.push(chunk.subarray(0, remaining));
+        stdoutBytes += remaining;
+        truncated = true;
+      } else {
+        stdout.push(chunk);
+        stdoutBytes += chunk.length;
+      }
+    });
+    child.stderr.on('data', chunk => {
+      if (stopped) return;
+      const remaining = stderrLimit - stderrBytes;
+      if (remaining <= 0) { truncated = true; return; }
+      if (chunk.length > remaining) {
+        stderr.push(chunk.subarray(0, remaining));
+        stderrBytes += remaining;
+        truncated = true;
+      } else {
+        stderr.push(chunk);
+        stderrBytes += chunk.length;
+      }
+    });
+
+    const timer = setTimeout(() => stop('timeout'), timeoutMs);
+    const cancel = () => stop('cancelled');
+    signal?.addEventListener('abort', cancel, { once: true });
+    if (signal?.aborted) cancel();
+    child.once('error', () => { stopped ??= 'spawn_error'; });
+    child.once('close', (code, exitSignal) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+      const outText = Buffer.concat(stdout).toString();
+      const errText = Buffer.concat(stderr).toString();
+      const reason = stopped || (exitSignal && 'signal');
+      if (reason) {
+        const message = reason === 'timeout'
+          ? `SSH 命令超过 ${Math.round(timeoutMs / 1000)} 秒，已中止。`
+          : (reason === 'cancelled' ? '已取消远端命令执行。' : ERROR_MESSAGES[reason]);
+        return resolve({
+          host: host.name, ok: false, stdout: outText,
+          stderr: errText ? `${errText}\n${message}` : message,
+          code, reason, truncated,
+        });
+      }
+      if (code === 255) {
+        return resolve({
+          host: host.name, ok: false, stdout: '', stderr: sshDiagnostic(errText),
+          code, reason: 'ssh_error', truncated: false,
+        });
+      }
+      resolve({
+        host: host.name, ok: code === 0, stdout: outText, stderr: errText,
+        code, reason: code === 0 ? null : 'remote_error', truncated,
+      });
+    });
+  });
+}
